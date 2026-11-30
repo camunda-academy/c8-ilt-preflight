@@ -25,6 +25,9 @@ func WriteResultJSON(r model.Result, outPath string, secrets redact.Secrets) (st
 	}
 
 	if reason := secrets.ScanForLeak(string(data)); reason != "" {
+		if !redact.LeakIsUnexpected(reason) {
+			return "", fmt.Errorf("REFUSING to write result: %s", reason)
+		}
 		return "", fmt.Errorf("REFUSING to write result: %s — this is a bug, please report it without sharing the output", reason)
 	}
 

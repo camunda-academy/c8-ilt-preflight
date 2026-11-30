@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit;
  * Layer 2 Java Maven dependency-resolution probe.
  *
  * Catches the corporate-mirror failure case: a Nexus/Artifactory mirror
- * (`<mirrorOf>*</mirrorOf>` in settings.xml) that can't serve the Camunda 8.9
+ * (`<mirrorOf>*</mirrorOf>` in settings.xml) that can't serve the Camunda 8.10
  * training artifacts -- missing, stale-pinned, or 401. The build dies at
  * dependency resolution, independent of cluster network/TLS: curl/openssl pass,
  * the transport probes pass, the training build is still broken. No amount of
@@ -81,7 +81,12 @@ import java.util.concurrent.TimeUnit;
 public final class DepCheck {
 
   // Training coordinates -- ONE place, bump per Camunda release.
-  private static final String CAMUNDA_VERSION = "8.9.15";
+  private static final String CAMUNDA_VERSION = "8.10.12";
+
+  // Pinned rather than "dependency:...": an unversioned prefix resolves to
+  // whatever the newest release in the repository is, and Maven then executes
+  // that plugin. 3.8.1 still runs on Maven 3.6.3 and Java 8.
+  static final String DEPENDENCY_PLUGIN = "org.apache.maven.plugins:maven-dependency-plugin:3.8.1";
   private static final String[] ARTIFACTS = {
     "io.camunda:camunda-spring-boot-starter:" + CAMUNDA_VERSION, // SB4
     "io.camunda:camunda-spring-boot-3-starter:" + CAMUNDA_VERSION, // SB3.5
@@ -113,6 +118,7 @@ public final class DepCheck {
         return;
       }
     }
+    Shared.sweepStaleTempDirs();
     try {
       if (args.length == 2 && args[0].equals("--fetch-sdk")) {
         System.exit(fetchSdk(Paths.get(args[1])));
@@ -180,7 +186,7 @@ public final class DepCheck {
     Path work = null;
     try {
       trust = Shared.prepareMavenTrust();
-      work = Files.createTempDirectory("c8-depcheck");
+      work = Shared.markOwnTempDir(Files.createTempDirectory("c8-depcheck"));
       System.err.println("[java depcheck] Maven trust store: " + trust.label);
       if (trust.problem != null) {
         System.out.println(Shared.fragment(
@@ -346,7 +352,7 @@ public final class DepCheck {
     // every run so a warm ~/.m2 cache can't mask a broken remote.
     Path repo = work.resolve("repo-" + leg);
     List<String> cmd = list(mvn, "-B", "-ntp", "-f", pom.toString(),
-        "dependency:go-offline", "-Dmaven.repo.local=" + repo.toString());
+        DEPENDENCY_PLUGIN + ":go-offline", "-Dmaven.repo.local=" + repo.toString());
     cmd.addAll(settingsArgs);
 
     String[] res = runProcess(cmd, null, env, LEG_TIMEOUT_SECONDS, false);
@@ -424,7 +430,7 @@ public final class DepCheck {
             "maven-dependency-resolution", "WARN", "CONFIG_ERROR", trust.problem));
       }
       Map<String, String> env = trust.env();
-      List<String> base = list(mvn, "-q", "-B", "dependency:copy-dependencies", "-DoutputDirectory=lib");
+      List<String> base = list(mvn, "-q", "-B", DEPENDENCY_PLUGIN + ":copy-dependencies", "-DoutputDirectory=lib");
 
       String[] first = runProcess(base, sdkDir, env, SDK_FETCH_TIMEOUT_SECONDS, true);
       if (first[0].equals("0")) {
@@ -496,6 +502,20 @@ public final class DepCheck {
     }
   }
 
+  /** The mirror URL as it may appear in a message: scheme, host, port and path,
+   * never the userinfo or query string, either of which can carry a credential
+   * that a message is copied out of this machine with. */
+  private static String mirrorForMessage(URI u) {
+    if (u.getHost() == null || u.getHost().isEmpty() || u.getScheme() == null) {
+      // Without a host the parse is unreliable ("user:pass@nexus" reads as
+      // scheme "user"), so nothing of the value is repeated.
+      return "(the value given)";
+    }
+    String port = u.getPort() < 0 ? "" : ":" + u.getPort();
+    String path = u.getRawPath() == null ? "" : u.getRawPath();
+    return u.getScheme() + "://" + u.getHost() + port + path;
+  }
+
   /** Rejects a CAMUNDA_MAVEN_MIRROR value that must not be pointed at.
    *
    * <p>Returns null when the value is usable, otherwise the operator-facing
@@ -517,21 +537,21 @@ public final class DepCheck {
       u = new URI(mirrorUrl);
     } catch (URISyntaxException e) {
       return "the Maven mirror URL (--maven-mirror / CAMUNDA_MAVEN_MIRROR) is not a valid URL, so it was "
-          + "NOT used and the mirror check did not run: " + mirrorUrl + " -- check for stray spaces, "
+          + "NOT used and the mirror check did not run -- check for stray spaces, "
           + "quotes or backslashes, then re-run with the mirror's full https:// URL.";
     }
     String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
     if (scheme.equals("https")) {
       if (u.getHost() == null || u.getHost().isEmpty()) {
         return "the Maven mirror URL (--maven-mirror / CAMUNDA_MAVEN_MIRROR) has no host, so it was NOT "
-            + "used and the mirror check did not run: " + mirrorUrl + " -- re-run with the mirror's full "
+            + "used and the mirror check did not run: " + mirrorForMessage(u) + " -- re-run with the mirror's full "
             + "https:// URL, for example https://nexus.example.com/repository/maven-public/.";
       }
       return null;
     }
     if (scheme.equals("http")) {
       return "the Maven mirror URL (--maven-mirror / CAMUNDA_MAVEN_MIRROR) is a plaintext http:// URL, so "
-          + "it was NOT used and the mirror check did not run: " + mirrorUrl + " -- testing a mirror "
+          + "it was NOT used and the mirror check did not run: " + mirrorForMessage(u) + " -- testing a mirror "
           + "points Maven at it for EVERYTHING, including Maven's own build plugins, which Maven "
           + "downloads and then EXECUTES on this machine. Over http:// that download is unprotected and "
           + "anyone on the network path can replace it with modified code. Re-run with the mirror's "
@@ -541,7 +561,7 @@ public final class DepCheck {
           + "baseline alone.";
     }
     return "the Maven mirror URL (--maven-mirror / CAMUNDA_MAVEN_MIRROR) is not an https:// URL, so it "
-        + "was NOT used and the mirror check did not run: " + mirrorUrl + " -- re-run with the mirror's "
+        + "was NOT used and the mirror check did not run: " + mirrorForMessage(u) + " -- re-run with the mirror's "
         + "full URL including the https:// scheme, for example "
         + "https://nexus.example.com/repository/maven-public/.";
   }
@@ -651,6 +671,7 @@ public final class DepCheck {
     if (env != null) {
       pb.environment().putAll(env);
     }
+    Shared.removeSecrets(pb.environment());
     Process p;
     try {
       p = pb.start();
@@ -747,16 +768,9 @@ public final class DepCheck {
   }
 
   /** Settings for the explicit-mirror leg: a mirrorOf=* mirror at the given URL,
-   * plus a repository/pluginRepository pair carrying
-   * <code>&lt;checksumPolicy&gt;fail&lt;/checksumPolicy&gt;</code>.
-   *
-   * <p>checksumPolicy is a repository property, not a mirror property, so it has
-   * to be attached to repository definitions: `central` is redefined here (for
-   * both regular artifacts and plugins) with the strict policy, and the
-   * mirrorOf=* mirror then serves it. Maven's default policy is `warn`, which
-   * downloads and uses an artifact whose checksum does not match and only
-   * prints a warning; `fail` makes the build stop instead. The URL is escaped
-   * for XML by xmlEscape -- a mirror URL can legitimately contain `&amp;`. */
+   * serving the strict-checksum `central` definitions from
+   * Shared.strictCentralProfileXml. The URL is escaped for XML by xmlEscape --
+   * a mirror URL can legitimately contain `&amp;`. */
   private static String mirrorSettingsXml(String mirrorUrl) {
     StringBuilder sb = new StringBuilder();
     sb.append("<settings xmlns=\"http://maven.apache.org/SETTINGS/1.0.0\">");
@@ -764,29 +778,9 @@ public final class DepCheck {
     sb.append("<id>c8-explicit-mirror</id><name>c8-explicit</name>");
     sb.append("<url>").append(Shared.xmlEscape(mirrorUrl)).append("</url><mirrorOf>*</mirrorOf>");
     sb.append("</mirror></mirrors>");
-    sb.append("<profiles><profile><id>c8-strict-checksums</id>");
-    sb.append("<repositories>");
-    sb.append(strictRepoBody("repository"));
-    sb.append("</repositories>");
-    sb.append("<pluginRepositories>");
-    sb.append(strictRepoBody("pluginRepository"));
-    sb.append("</pluginRepositories>");
-    sb.append("</profile></profiles>");
-    sb.append("<activeProfiles><activeProfile>c8-strict-checksums</activeProfile></activeProfiles>");
+    sb.append(Shared.strictCentralProfileXml());
     sb.append("</settings>");
     return sb.toString();
-  }
-
-  /** One `central` (plugin)repository definition with strict checksums. The URL
-   * is Central's, but every request is redirected by the mirrorOf=* mirror
-   * above -- the definition exists to carry the checksum policy. */
-  private static String strictRepoBody(String element) {
-    return "<" + element + ">"
-        + "<id>central</id><name>c8-depcheck-central</name>"
-        + "<releases><enabled>true</enabled><checksumPolicy>fail</checksumPolicy></releases>"
-        + "<snapshots><enabled>false</enabled><checksumPolicy>fail</checksumPolicy></snapshots>"
-        + "<url>https://repo.maven.apache.org/maven2</url>"
-        + "</" + element + ">";
   }
 
   private DepCheck() {}

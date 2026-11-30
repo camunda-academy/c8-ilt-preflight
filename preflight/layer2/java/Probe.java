@@ -28,14 +28,14 @@ import javax.net.ssl.TrustManagerFactory;
  * Env vars:
  *   CAMUNDA_REST_ADDRESS         full cluster REST URL (wins over CAMUNDA_REGION)
  *   CAMUNDA_REGION               region slug, default bru-2
- *   CAMUNDA_CA_CERTIFICATE_PATH  extra CA PEM -- the REAL env var name the Java
- *       SDK reads (verified against camunda-client-java 8.9.15 source,
- *       CamundaClientEnvironmentVariables.CA_CERTIFICATE_VAR). This is
- *       DELIBERATELY NOT the same name as CAMUNDA_MTLS_CA_PATH used by the
- *       Go/Python/TypeScript probes -- if a customer sets CAMUNDA_MTLS_CA_PATH
- *       instead (the natural mistake after reading the rest of this tool's
- *       docs), the real Java client silently ignores it. This probe detects
- *       that exact mismatch and WARNs about it (see buildTrustContext()).
+ *   CAMUNDA_CA_CERTIFICATE_PATH  extra CA PEM, read by the Java SDK
+ *       (CamundaClientEnvironmentVariables.CA_CERTIFICATE_VAR, verified
+ *       against camunda-client-java 8.10.12 source).
+ *   CAMUNDA_MTLS_CA_PATH         the same, under the name the other SDKs use.
+ *       The Java SDK reads it too since 8.10 (MTLS_CA_PATH_VAR) and applies it
+ *       the same way; used when CAMUNDA_CA_CERTIFICATE_PATH is unset (see
+ *       Shared.javaCaPath for the precedence). Before 8.10 the Java SDK
+ *       ignored this name.
  *   CAMUNDA_JAVA_TRUSTSTORE      path to a JKS/PKCS12 truststore file, applied
  *       as -Djavax.net.ssl.trustStore before any SSL work (this tool's own
  *       --java-truststore flag). Lets an operator hand the JVM a merged
@@ -51,9 +51,9 @@ import javax.net.ssl.TrustManagerFactory;
  * project:
  *   {runtime, trustStoreExercised, target, verdict, errorClass, detail}
  *
- * Trust-store behavior, verified against camunda-client-java 8.9.15 source
- * (io.camunda.client.impl.http.HttpClientFactory.createSslContext /
- * createKeyStore), NOT assumed:
+ * Trust-store behavior, verified against camunda-client-java 8.10.12 source
+ * (io.camunda.client.impl.tls.TlsContexts.createRestSslContext /
+ * loadTrustMaterial / pemCertificatesToKeyStore), NOT assumed:
  *
  *  - With no custom CA path set, the real client's REST transport (Apache
  *    HttpClient 5) uses SSLContexts.createDefault() -- the JVM's own default
@@ -65,9 +65,9 @@ import javax.net.ssl.TrustManagerFactory;
  *  - Once a custom CA path IS set, the real client's trust store logic
  *    REPLACES cacerts entirely with a fresh, otherwise-empty KeyStore
  *    containing ONLY the certs parsed from that one PEM file (see
- *    createKeyStore: KeyStore.getInstance(...); store.load(null); then only
- *    the PEM's certs are added -- cacerts is never consulted again). This is
- *    the OPPOSITE of Go's BuildRootPool (appends to the system pool) and
+ *    pemCertificatesToKeyStore: KeyStore.getInstance(...); store.load(null);
+ *    then only the PEM's certs are added -- cacerts is never consulted
+ *    again). This is the OPPOSITE of Go's BuildRootPool (appends to the system pool) and
  *    Python's certifi-plus-custom-CA approach. This probe's custom-CA path
  *    REPLACES too, to faithfully mirror what the real SDK will actually
  *    trust -- a probe that merely appended (like Go/Python do) would risk a
@@ -119,7 +119,7 @@ public final class Probe {
 
     String proxyUrl = Shared.getProxyUrl();
     if (proxyUrl != null) {
-      System.err.println("[java probe] using proxy: " + Shared.scrubUrlCreds(proxyUrl));
+      System.err.println("[java probe] using proxy: " + Shared.proxyDisplay(proxyUrl));
     }
     System.err.println("[java probe] trust store: " + trust.label);
 
@@ -156,26 +156,18 @@ public final class Probe {
   }
 
   private static TrustContext buildTrustContext() throws Exception {
-    String caPath = Shared.envOrEmpty("CAMUNDA_CA_CERTIFICATE_PATH");
-    String wrongNameCaPath = Shared.envOrEmpty("CAMUNDA_MTLS_CA_PATH");
+    // CAMUNDA_CA_CERTIFICATE_PATH, else CAMUNDA_MTLS_CA_PATH -- the real
+    // client reads both since 8.10; see Shared.javaCaPath.
+    String caPath = Shared.javaCaPath()[0];
 
     String configWarning = null;
-    if (caPath.isEmpty() && !wrongNameCaPath.isEmpty()) {
-      // The exact trap this probe exists to catch: a participant used to the
-      // Go/Python/TypeScript env var sets CAMUNDA_MTLS_CA_PATH,
-      // which the real Java client does not read at all -- it stays on cacerts
-      // and keeps failing behind an intercepting proxy, looking like the fix
-      // "didn't work" when really the wrong env var name was used.
-      configWarning =
-          Shared.fragment(
-              apiHostConfigTarget(),
-              "WARN",
-              "CONFIG_ERROR",
-              "CAMUNDA_MTLS_CA_PATH is set, but Java needs a different variable name: "
-                  + "CAMUNDA_CA_CERTIFICATE_PATH. Your custom certificate will NOT be applied until you set "
-                  + "CAMUNDA_CA_CERTIFICATE_PATH to the same path.");
-    } else if (!caPath.isEmpty()) {
+    if (!caPath.isEmpty()) {
       configWarning = Shared.javaTrustStoreIgnoredWarning(apiHostConfigTarget(), caPath);
+    }
+    String caVarsWarning = Shared.javaCaVarsWarning(apiHostConfigTarget());
+    if (caVarsWarning != null) {
+      // One fragment per line -- printed as-is by main().
+      configWarning = configWarning == null ? caVarsWarning : configWarning + "\n" + caVarsWarning;
     }
 
     if (caPath.isEmpty()) {
@@ -184,7 +176,7 @@ public final class Probe {
 
     // REPLACE, not append -- see the class-level doc comment. Build a fresh
     // KeyStore containing ONLY the certs from this one PEM file, exactly
-    // mirroring HttpClientFactory.createKeyStore in the real SDK.
+    // mirroring TlsContexts.pemCertificatesToKeyStore in the real SDK.
     KeyStore keyStore = KeyStore.getInstance(KeyStore.getDefaultType());
     keyStore.load(null, null);
     CertificateFactory cf = CertificateFactory.getInstance("X.509");
@@ -276,8 +268,8 @@ public final class Probe {
                     + trust.label
                     + ": "
                     + e
-                    + " -- likely a TLS-intercepting proxy; import its root CA via "
-                    + "CAMUNDA_CA_CERTIFICATE_PATH"
+                    + " -- likely a TLS-intercepting proxy; trust its root CA with --trust-ca "
+                    + "(CAMUNDA_MTLS_CA_PATH)"
                 : classified[1];
         return Shared.fragment(target, "FAIL", errorClass, detail, trust.label);
       }

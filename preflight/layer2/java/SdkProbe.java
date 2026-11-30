@@ -3,6 +3,7 @@ import io.camunda.client.CamundaClientBuilder;
 import io.camunda.client.CredentialsProvider;
 import io.camunda.client.api.command.ClientException;
 import io.camunda.client.api.command.ClientHttpException;
+import io.camunda.client.api.response.StatusResponse;
 import io.camunda.client.api.response.Topology;
 import io.camunda.client.impl.NoopCredentialsProvider;
 import io.camunda.client.impl.oauth.OAuthCredentialsProviderBuilder;
@@ -21,13 +22,13 @@ import java.net.URI;
  *   javac -encoding UTF-8 -cp &lt;resolved classpath&gt; SdkProbe.java Shared.java
  *   java -Dstdout.encoding=UTF-8 -cp out:&lt;resolved classpath&gt; SdkProbe
  *
- * The vanilla client (io.camunda:camunda-client-java:8.9.15) is used directly
+ * The vanilla client (io.camunda:camunda-client-java:8.10.12) is used directly
  * -- no Spring Boot Starter, no Spring context. This is the "literal SDK
  * connects + gets topology" real confirmation that complements the SDK-free
  * native probe (Probe.java) -- catching proxy-handling/config issues the raw
  * probe can't.
  *
- * Real facts below verified against camunda-client-java 8.9.15 source (jar +
+ * Real facts below verified against camunda-client-java 8.10.12 source (jar +
  * sources jar from Maven Central), not assumed:
  *
  *  - CamundaClientBuilder auto-wires an OAuth CredentialsProvider whenever
@@ -76,8 +77,12 @@ import java.net.URI;
  *
  *  - send().join() unwraps the real cause directly (HttpCamundaFuture
  *    .unwrapExecutionException) -- catching ClientHttpException (which
- *    carries a real HTTP status via .code()) is sufficient for 401/503/etc.
+ *    carries a real HTTP status via .code()) is sufficient for 401/404/etc.
  *    without parsing exception text, mirroring the Python SDK's typed errors.
+ *    The one exception is a 503 from the status endpoint: newStatusRequest()
+ *    accepts it as an answer and returns StatusResponse.Status.DOWN instead of
+ *    throwing (StatusRequestImpl's success predicate), so the probe checks the
+ *    returned status.
  */
 public final class SdkProbe {
   private static final String USAGE =
@@ -114,10 +119,11 @@ public final class SdkProbe {
     int exitCode = 0;
 
     // Must happen before any HttpClient/SSLContext is built in this process --
-    // see Shared.applyJavaTrustStoreSystemProperty(). Apache HttpClient5's
-    // .useSystemProperties() (used below when no CAMUNDA_CA_CERTIFICATE_PATH
-    // is set) honors -Djavax.net.ssl.trustStore the same way the native
-    // probe's SSLContext.getDefault() does.
+    // see Shared.applyJavaTrustStoreSystemProperty(). The client's default
+    // SSL context (TlsContexts.defaultContext, used when no CA path is set)
+    // initializes the JDK's default TrustManagerFactory, which honors
+    // -Djavax.net.ssl.trustStore the same way the native probe's
+    // SSLContext.getDefault() does.
     String trustStoreWarning = Shared.applyJavaTrustStoreSystemProperty(restBase.host + " (config)");
     if (trustStoreWarning != null) {
       System.out.println(trustStoreWarning);
@@ -139,22 +145,22 @@ public final class SdkProbe {
                   + " to run the check. Use the canonical form (no ':443', no '/v2') in real application config."));
     }
 
-    String caPath = Shared.envOrEmpty("CAMUNDA_CA_CERTIFICATE_PATH");
-    String wrongNameCaPath = Shared.envOrEmpty("CAMUNDA_MTLS_CA_PATH");
-    if (caPath.isEmpty() && !wrongNameCaPath.isEmpty()) {
-      System.out.println(
-          Shared.fragment(
-              restBase.host + " (config)",
-              "WARN",
-              "CONFIG_ERROR",
-              "CAMUNDA_MTLS_CA_PATH is set, but Java needs a different variable name: "
-                  + "CAMUNDA_CA_CERTIFICATE_PATH. Your custom certificate will NOT be applied until you set "
-                  + "CAMUNDA_CA_CERTIFICATE_PATH to the same path."));
-    } else if (!caPath.isEmpty()) {
+    // CAMUNDA_CA_CERTIFICATE_PATH, else CAMUNDA_MTLS_CA_PATH -- the real
+    // client reads both since 8.10 and builds the same CA-only trust store from
+    // either; see Shared.javaCaPath. Applied below through caCertificatePath(),
+    // since environment overrides are switched off for this client.
+    String[] ca = Shared.javaCaPath();
+    String caPath = ca[0];
+    String caVar = ca[1];
+    if (!caPath.isEmpty()) {
       String tsIgnoredWarning = Shared.javaTrustStoreIgnoredWarning(restBase.host + " (config)", caPath);
       if (tsIgnoredWarning != null) {
         System.out.println(tsIgnoredWarning);
       }
+    }
+    String caVarsWarning = Shared.javaCaVarsWarning(restBase.host + " (config)");
+    if (caVarsWarning != null) {
+      System.out.println(caVarsWarning);
     }
 
     // Translate this tool's HTTPS_PROXY/HTTP_PROXY convention into the JVM
@@ -164,7 +170,7 @@ public final class SdkProbe {
     String proxyUrl = Shared.getProxyUrl();
     if (proxyUrl != null) {
       applyProxySystemProperties(proxyUrl);
-      System.err.println("[java sdk-probe] using proxy: " + Shared.scrubUrlCreds(proxyUrl));
+      System.err.println("[java sdk-probe] using proxy: " + Shared.proxyDisplay(proxyUrl));
     }
 
     boolean hasCreds =
@@ -178,7 +184,7 @@ public final class SdkProbe {
     // the environment and OVERWRITES the restAddress we set below
     // (CamundaClientBuilderImpl.applyOverrides -> restAddress(getURIFromString(env))).
     // When the environment holds the raw Console ":443" form, that override
-    // undoes the normalization and the SDK hits .../:443/.../v2/status ->
+    // undoes the normalization and the SDK hits .../:443/.../cluster/v2/status ->
     // Cloudflare "default backend - 404". We set restAddress, credentials, and
     // caCertificatePath explicitly here, so we want NONE of the env re-reads.
     CamundaClientBuilder builder =
@@ -204,12 +210,12 @@ public final class SdkProbe {
           .audience(Shared.envOrDefault("CAMUNDA_TOKEN_AUDIENCE", "zeebe.camunda.io"))
           .authorizationServerUrl(
               Shared.envOrDefault("CAMUNDA_OAUTH_URL", "https://login.cloud.camunda.io/oauth/token"));
-      // Verified in camunda-client-java 8.9.15 source (OAuthCredentialsProvider
+      // Verified in camunda-client-java 8.10.12 source (OAuthCredentialsProvider
       // uses its own HttpsURLConnection for the token fetch, and only trusts a
       // custom CA if truststorePath()/keystorePath() are set on THIS builder --
       // a completely separate config surface from CamundaClientBuilder's
-      // caCertificatePath(), which we don't wire here). With
-      // only CAMUNDA_CA_CERTIFICATE_PATH set, the token-fetch connection stays
+      // caCertificatePath() and its CAMUNDA_MTLS_* settings, which we don't
+      // wire here). With only a CA path set, the token-fetch connection stays
       // on cacerts, so it rejects an intercepting proxy's cert while the main
       // REST client (which DOES get caCertificatePath) accepts the same proxy
       // fine -- surfacing as a ConnectionClosedException on every call, since
@@ -224,7 +230,7 @@ public final class SdkProbe {
                 restBase.host + " (config)",
                 "WARN",
                 "CONFIG_ERROR",
-                "CAMUNDA_CA_CERTIFICATE_PATH is set, but the real SDK's OAuth token-fetch client does not "
+                caVar + " is set, but the real SDK's OAuth token-fetch client does not "
                     + "inherit it -- it has its own separate trust-store config that this tool does not wire. "
                     + "The OAuth call to login.cloud.camunda.io will likely fail behind an intercepting proxy "
                     + "(watch for a ConnectionClosedException below). Use --java-truststore instead for full "
@@ -237,13 +243,30 @@ public final class SdkProbe {
     try (CamundaClient client = builder.build()) {
       String statusTarget = restBase.host + " (sdk status)";
       try {
-        client.newStatusRequest().send().join();
-        System.out.println(Shared.fragment(statusTarget, "PASS", "OK", "SDK newStatusRequest() succeeded", trustLabel));
+        // A 503 does NOT throw: the client counts both 200 and 503 as answers
+        // (StatusRequestImpl's success predicate) and reports the cluster's own
+        // verdict as getStatus() -- DOWN for a 503 or a "DOWN" body. Ignoring
+        // the returned value would report an unhealthy cluster as PASS.
+        StatusResponse status = client.newStatusRequest().send().join();
+        if (status != null && status.getStatus() == StatusResponse.Status.DOWN) {
+          System.out.println(
+              sdkFragment(
+                  statusTarget,
+                  "FAIL",
+                  "CLUSTER_UNHEALTHY_503",
+                  "cluster reachable but unhealthy (it reports itself DOWN) -- likely our shared preflight "
+                      + "cluster, not your network",
+                  trustLabel));
+          exitCode = 1;
+        } else {
+          System.out.println(sdkFragment(statusTarget, "PASS", "OK", "SDK newStatusRequest() succeeded", trustLabel));
+        }
       } catch (ClientHttpException e) {
         // Mirror the Go binary's status.go classification: a completed TLS
         // handshake plus ANY clean HTTP response means transport reached the
-        // cluster edge, so it is NEVER a customer-side network FAIL. 204 =
-        // healthy (the try-block above); 503 = cluster unhealthy; ANY other
+        // cluster edge, so it is NEVER a customer-side network FAIL. 200/503
+        // never get here (the try-block above reads their UP/DOWN status); a
+        // 503 the client could not parse can, and is cluster unhealthy; ANY other
         // status (incl. 404 "default backend" from a paused/blipping
         // cluster) = reached-the-edge-no-route -> FAIL "our cluster, not your
         // network" (severity: blocks training right now; attribution: never
@@ -255,7 +278,7 @@ public final class SdkProbe {
         // ClientHttpException and carries .code(), so it lands here too.
         if (e.code() == 503) {
           System.out.println(
-              Shared.fragment(
+              sdkFragment(
                   statusTarget,
                   "FAIL",
                   "CLUSTER_UNHEALTHY_503",
@@ -263,12 +286,12 @@ public final class SdkProbe {
                       + e,
                   trustLabel));
         } else {
-          System.out.println(Shared.fragment(statusTarget, "FAIL", "CLUSTER_EDGE_404", clusterEdgeDetail(e.code()), trustLabel));
+          System.out.println(sdkFragment(statusTarget, "FAIL", "CLUSTER_EDGE_404", clusterEdgeDetail(e.code()), trustLabel));
         }
         exitCode = 1;
       } catch (ClientException e) {
         String[] classified = Shared.classifyTransportError(e.getCause() != null ? e.getCause() : e);
-        System.out.println(Shared.fragment(statusTarget, "FAIL", classified[0], classified[1], trustLabel));
+        System.out.println(sdkFragment(statusTarget, "FAIL", classified[0], classified[1], trustLabel));
         exitCode = 1;
       }
 
@@ -281,7 +304,7 @@ public final class SdkProbe {
 
       if (!hasCreds) {
         System.out.println(
-            Shared.fragment(
+            sdkFragment(
                 topologyTarget,
                 "SKIP",
                 "OK",
@@ -292,7 +315,7 @@ public final class SdkProbe {
           Topology topo = client.newTopologyRequest().send().join();
           int brokerCount = topo.getBrokers() != null ? topo.getBrokers().size() : -1;
           System.out.println(
-              Shared.fragment(
+              sdkFragment(
                   topologyTarget,
                   "PASS",
                   "OK",
@@ -306,25 +329,64 @@ public final class SdkProbe {
           // in the Go binary) -- same reasoning as the status check above.
           if (e.code() == 401) {
             System.out.println(
-                Shared.fragment(
+                sdkFragment(
                     topologyTarget,
                     "FAIL",
                     "TOPOLOGY_AUTH_FAIL",
                     "authenticated topology request rejected (401): " + e,
                     trustLabel));
           } else {
-            System.out.println(Shared.fragment(topologyTarget, "FAIL", "CLUSTER_EDGE_404", clusterEdgeDetail(e.code()), trustLabel));
+            System.out.println(sdkFragment(topologyTarget, "FAIL", "CLUSTER_EDGE_404", clusterEdgeDetail(e.code()), trustLabel));
           }
           exitCode = 1;
         } catch (ClientException e) {
           String[] classified = Shared.classifyTransportError(e.getCause() != null ? e.getCause() : e);
-          System.out.println(Shared.fragment(topologyTarget, "FAIL", classified[0], classified[1], trustLabel));
+          System.out.println(sdkFragment(topologyTarget, "FAIL", classified[0], classified[1], trustLabel));
           exitCode = 1;
         }
       }
     }
 
     return exitCode;
+  }
+
+  /** Pinned SDK version the run script fetches (CAMUNDA_JAVA_SDK_PIN), compared
+   * with the camunda-client-java jar actually on the classpath. Non-empty when
+   * they differ: jars left from an earlier release of this tool, used because
+   * the refresh could not run or failed. */
+  private static final String VERSION_NOTE = versionNote();
+
+  private static String versionNote() {
+    String pinned = Shared.envOrEmpty("CAMUNDA_JAVA_SDK_PIN");
+    if (pinned.isEmpty()) {
+      return "";
+    }
+    String actual = "";
+    try {
+      String loc = CamundaClient.class.getProtectionDomain().getCodeSource().getLocation().getPath();
+      java.util.regex.Matcher m =
+          java.util.regex.Pattern.compile("camunda-client-java-([^/\\\\]+)\\.jar$").matcher(loc);
+      if (m.find()) {
+        actual = m.group(1);
+      }
+    } catch (RuntimeException e) {
+      return "";
+    }
+    if (actual.isEmpty() || actual.equals(pinned)) {
+      return "";
+    }
+    System.err.println(
+        "[java sdk-probe] checked with camunda-client-java " + actual + " found in sdk/lib, not the pinned " + pinned);
+    return " (Checked with camunda-client-java " + actual + " found in sdk/lib, not the pinned " + pinned
+        + ": fetching the pinned version was turned off, Maven was not found, or the fetch failed.)";
+  }
+
+  private static String sdkFragment(String target, String verdict, String errorClass, String detail) {
+    return Shared.fragment(target, verdict, errorClass, detail + VERSION_NOTE);
+  }
+
+  private static String sdkFragment(String target, String verdict, String errorClass, String detail, String trust) {
+    return Shared.fragment(target, verdict, errorClass, detail + VERSION_NOTE, trust);
   }
 
   /** Builds the "reached the cluster edge, our side not yours" detail, mirroring

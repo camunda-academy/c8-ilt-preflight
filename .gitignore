@@ -44,6 +44,9 @@ preflight/layer2/java/sdk/
 # committed). package.json + package-lock.json ARE committed (the exact pin +
 # hash-verified lockfile probe_sdk.js installs against).
 preflight/layer2/typescript/node_modules/
+# Previous node_modules, moved aside while probe_sdk.js reinstalls the pinned SDK
+# (removed again afterwards; only left behind if the process is killed mid-install).
+preflight/layer2/typescript/node_modules.prev/
 
 # C#/.NET build outputs + NuGet restore artifacts (Layer 2 csharp probes —
 # both Probe/ tier 1 and SdkProbe/ tier 2 are rebuilt by run.sh/run.cmd on

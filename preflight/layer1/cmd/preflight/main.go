@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,16 +24,23 @@ import (
 )
 
 // ToolVersion is overridable at build time via -ldflags "-X main.ToolVersion=x.y.z".
-var ToolVersion = "1.0.1"
+var ToolVersion = "1.0.2"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
+// consoleErrf prints an error or warning line to stderr, censored the same way
+// as the command line recorded in the result: these lines carry paths and
+// argument values, and participants share their console output too.
+func consoleErrf(format string, a ...any) {
+	fmt.Fprint(os.Stderr, config.CensorMessage(fmt.Sprintf(format, a...), os.Args[1:]))
+}
+
 func run(argv []string) int {
 	cfg, err := config.Parse(argv)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		consoleErrf("config error: %v\n", err)
 		return int(model.ExitConfigError)
 	}
 
@@ -48,18 +56,18 @@ func run(argv []string) int {
 		DiagnosticInsecureSkipVerify: cfg.DiagnosticInsecureSkipVerify,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "could not build HTTP client: %v\n", err)
+		consoleErrf("could not build HTTP client: %v\n", err)
 		return int(model.ExitConfigError)
 	}
 
 	rootPool, err := checks.BuildRootPool(cfg.CustomCAPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "could not build trust pool: %v\n", err)
+		consoleErrf("could not build trust pool: %v\n", err)
 		return int(model.ExitConfigError)
 	}
 
 	ctx := context.Background()
-	secrets := redact.Secrets{ClientSecret: cfg.ClientSecret, ClientID: cfg.ClientID, ProxyPassword: proxyPassword(cfg.ProxyURL, cfg.Target.APIHost), JavaTrustStorePassword: cfg.JavaTrustStorePassword}
+	secrets := redact.Secrets{ClientSecret: cfg.ClientSecret, ClientID: cfg.ClientID, ProxyPassword: proxyPassword(cfg.ProxyURL, cfg.Target.APIHost), JavaTrustStorePassword: cfg.JavaTrustStorePassword, EnvCredentials: config.EnvAliasSecrets()}
 
 	detectedProxy := checks.DetectedProxy("https://"+cfg.Target.APIHost, cfg.ProxyURL)
 	// Tailors the CONNECT_REFUSED/CONNECT_TIMEOUT remediation hint: only
@@ -81,6 +89,15 @@ func run(argv []string) int {
 		systemProxyDisplay = redact.MaskProxyValue(systemProxyDisplay)
 	}
 
+	// Every stage and probe text passes through this before it is printed or
+	// stored: it can quote paths, URLs, proxy addresses and runtime output
+	// (a crashed probe's stderr, for one). The proxy's resolved addresses are
+	// hidden too, since a failed connection reports the address, not the name.
+	censor := config.NewCensor(argv, systemProxyEntries(systemProxy)...)
+	if detectedProxy != "" {
+		censor.AddHosts(lookupProxyAddrs(ctx, detectedProxy)...)
+	}
+
 	result := model.Result{
 		SchemaVersion:   model.SchemaVersion,
 		ToolVersion:     ToolVersion,
@@ -89,6 +106,7 @@ func run(argv []string) int {
 		OS:              runtime.GOOS,
 		Arch:            runtime.GOARCH,
 		TrainingGroupID: cfg.TrainingGroupID,
+		CommandLine:     cfg.CommandLine(os.Args[0]),
 		// Non-nil so a --skip-transport run (which never calls add()) still
 		// marshals "stages": [] rather than null — a nil Go slice serializes
 		// as JSON null, which downstream consumers must not have to special-case.
@@ -112,7 +130,7 @@ func run(argv []string) int {
 	}
 	result.Verbose = cfg.Verbose
 	for _, w := range cfg.Target.Warnings {
-		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+		consoleErrf("warning: %s\n", w)
 	}
 
 	result.DiagnosticInsecure = cfg.DiagnosticInsecureSkipVerify
@@ -128,6 +146,7 @@ func run(argv []string) int {
 	//     The closure captures `secrets`, so the access token set
 	//     mid-run below is covered from that point on.
 	add := func(s model.Stage) {
+		s.Detail = censor.Text(s.Detail)
 		if cfg.DiagnosticInsecureSkipVerify && usesInsecureHTTPClient(s.Name) && s.Verdict == model.VerdictPass {
 			s.Verdict = model.VerdictWarn
 			s.RemediationCode = model.ErrTLSHandshakeFail
@@ -251,6 +270,10 @@ func run(argv []string) int {
 		MavenCentralOnly:       cfg.MavenCentralOnly,
 		TSProxySupport:         cfg.TSProxySupport,
 		NoSDKInstall:           cfg.NoSDKInstall,
+		ClientID:               cfg.ClientID,
+		ClientSecret:           cfg.ClientSecret,
+		OAuthURL:               cfg.OAuthURL,
+		Audience:               cfg.Audience,
 		Runtimes:               runtimeOverrides,
 	}
 	// Print the header BEFORE any probe runs, and stream each fragment the
@@ -272,9 +295,16 @@ func run(argv []string) int {
 		if report.IsConfigDiagnostic(p) {
 			return
 		}
-		fmt.Print(secrets.Scrub(report.ProbeLine(p)))
+		fmt.Print(secrets.Scrub(report.ProbeLine(censorFragment(censor, p))))
 	}
 	detected, skipped, runtimes, probes := launcher.Run(ctx, layer2Dir, stacks, explicitSelection, probeCfg, onProbeFragment)
+	for i := range probes {
+		probes[i] = censorFragment(censor, probes[i])
+	}
+	for i := range runtimes {
+		runtimes[i].Binary = censor.Text(runtimes[i].Binary)
+		runtimes[i].Version = censor.Text(runtimes[i].Version)
+	}
 	result.RuntimesDetected = detected
 	result.RuntimesSkipped = skipped
 	result.Runtimes = runtimes
@@ -319,10 +349,10 @@ func run(argv []string) int {
 
 	writtenPath, writeErr := report.WriteResultJSON(result, cfg.OutPath, secrets)
 	if writeErr != nil {
-		fmt.Fprintf(os.Stderr, "\ncould not write result JSON: %v\n", writeErr)
+		consoleErrf("\ncould not write result JSON: %v\n", writeErr)
 		return int(model.ExitGenericError)
 	}
-	fmt.Printf("\nResults written to: %s\n", writtenPath)
+	fmt.Print(config.CensorMessage(fmt.Sprintf("\nResults written to: %s\n", homeRelative(writtenPath)), os.Args[1:]))
 	fmt.Println("Share this file with your training contact if asked.")
 	// Only the default result filename is gitignored.
 	// If the file landed inside a git working tree (e.g. a custom
@@ -331,12 +361,14 @@ func run(argv []string) int {
 	// on the actual path regardless of filename.
 	//
 	if repo := gitRepoRoot(writtenPath); repo != "" {
-		fmt.Fprintf(os.Stderr, "warning: the result was written inside a git repository (%s). It may contain the real clusterId — move it out of the repo or add it to .gitignore before committing.\n", repo)
+		consoleErrf("warning: the result was written inside a git repository (%s). It may contain the real clusterId — move it out of the repo or add it to .gitignore before committing.\n", repo)
 	}
 
 	if cfg.LogFilePath != "" {
 		if logErr := report.WriteLogFile(cfg.LogFilePath, report.HumanSummary(result), secrets); logErr != nil {
-			fmt.Fprintf(os.Stderr, "could not write log file: %v\n", logErr)
+			consoleErrf("could not write log file: %v\n", logErr)
+		} else if repo := gitRepoRoot(cfg.LogFilePath); repo != "" {
+			consoleErrf("warning: the log file was written inside a git repository (%s). It describes this network and may contain the real clusterId — move it out of the repo or add it to .gitignore before committing.\n", repo)
 		}
 	}
 
@@ -379,6 +411,65 @@ func proxyPassword(explicitProxy, apiHost string) string {
 func mustURL(s string) *url.URL {
 	u, _ := url.Parse(s)
 	return u
+}
+
+// homeRelative writes a path under the user's home folder as %USERPROFILE%\...
+// (Windows) or ~/... (elsewhere): still usable to find the file, without the
+// user name the censored form would replace with a placeholder.
+func homeRelative(path string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	rel, err := filepath.Rel(home, path)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return path
+	}
+	if runtime.GOOS == "windows" {
+		return `%USERPROFILE%\` + rel
+	}
+	return "~/" + filepath.ToSlash(rel)
+}
+
+// censorFragment applies the censor to every free-text field of a probe
+// fragment.
+func censorFragment(c *config.Censor, p model.ProbeFragment) model.ProbeFragment {
+	p.Detail = c.Text(p.Detail)
+	p.Target = c.Text(p.Target)
+	p.TrustStoreExercised = c.Text(p.TrustStoreExercised)
+	return p
+}
+
+// systemProxyEntries splits the OS proxy setting into individual proxy
+// addresses. Windows allows a per-protocol list ("http=p:80;https=q:8080"),
+// and the auto-config script's own URL names an internal host as well.
+func systemProxyEntries(sp checks.SystemProxy) []string {
+	var out []string
+	for _, e := range strings.Split(sp.Server, ";") {
+		if _, addr, ok := strings.Cut(e, "="); ok {
+			e = addr
+		}
+		if e = strings.TrimSpace(e); e != "" {
+			out = append(out, e)
+		}
+	}
+	if sp.PACURL != "" {
+		out = append(out, sp.PACURL)
+	}
+	return out
+}
+
+// lookupProxyAddrs resolves the proxy's host name, so that its addresses can
+// be hidden as well. An address given directly needs no lookup.
+func lookupProxyAddrs(ctx context.Context, proxyURL string) []string {
+	u, err := url.Parse(proxyURL)
+	if err != nil || u.Hostname() == "" || net.ParseIP(u.Hostname()) != nil {
+		return nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, _ := net.DefaultResolver.LookupHost(lctx, u.Hostname())
+	return addrs
 }
 
 // gitRepoRoot walks up from path's directory looking for a .git entry, and
@@ -491,6 +582,11 @@ func skipRest(add func(model.Stage), host string, names ...string) {
 //	<exeDir>/layer2      — the real distribution layout (binary + layer2/ shipped together)
 //	<exeDir>/../layer2   — the repo layout (binary in preflight/releases/, probes in preflight/layer2/)
 //
+// The second is accepted only when it really is the repo layout (the binary in
+// a "releases" folder beside layer1/go.mod). Otherwise a binary copied on its
+// own to, say, C:\tools\ would pick up a C:\layer2 that any local user can
+// create.
+//
 // An explicit CAMUNDA_LAYER2_DIR override is honored first for controlled/dev
 // use (operator-set, not CWD-derived). Returns "" when none is found, which the
 // launcher treats as "no probe available" (SKIP), not an error.
@@ -502,9 +598,9 @@ func findLayer2Dir() string {
 		// execution the anchored lookup below exists to prevent — and the
 		// tool's own "set CAMUNDA_LAYER2_DIR" hint invites a relative answer.
 		if !filepath.IsAbs(override) {
-			fmt.Fprintf(os.Stderr, "warning: ignoring CAMUNDA_LAYER2_DIR %q — it must be an absolute path\n", override)
+			consoleErrf("warning: ignoring CAMUNDA_LAYER2_DIR %q — it must be an absolute path\n", override)
 		} else if st, err := os.Stat(override); err != nil || !st.IsDir() {
-			fmt.Fprintf(os.Stderr, "warning: ignoring CAMUNDA_LAYER2_DIR %q — not a directory\n", override)
+			consoleErrf("warning: ignoring CAMUNDA_LAYER2_DIR %q — not a directory\n", override)
 		} else {
 			return override
 		}
@@ -513,11 +609,19 @@ func findLayer2Dir() string {
 	if err != nil {
 		return ""
 	}
-	exeDir := filepath.Dir(exe)
-	for _, candidate := range []string{
-		filepath.Join(exeDir, "layer2"),
-		filepath.Join(exeDir, "..", "layer2"),
-	} {
+	return layer2Beside(filepath.Dir(exe))
+}
+
+// layer2Beside returns the layer2 directory for a binary in exeDir, per the
+// rules documented on findLayer2Dir.
+func layer2Beside(exeDir string) string {
+	candidates := []string{filepath.Join(exeDir, "layer2")}
+	if strings.EqualFold(filepath.Base(exeDir), "releases") {
+		if _, err := os.Stat(filepath.Join(exeDir, "..", "layer1", "go.mod")); err == nil {
+			candidates = append(candidates, filepath.Join(exeDir, "..", "layer2"))
+		}
+	}
+	for _, candidate := range candidates {
 		if st, err := os.Stat(candidate); err == nil && st.IsDir() {
 			return candidate
 		}

@@ -409,3 +409,64 @@ func TestParse_NoSDKInstall(t *testing.T) {
 		t.Error("CAMUNDA_SDK_AUTO_INSTALL=1 should keep the fetch enabled")
 	}
 }
+
+func TestParseRejectsStrayArguments(t *testing.T) {
+	for _, argv := range [][]string{
+		{"--host", "https://bru-2.api.camunda.io/11111111-2222-3333-4444-555555555555", "stray-value"},
+		{"--host", "https://bru-2.api.camunda.io/11111111-2222-3333-4444-555555555555", "--", "--client-secret", "S3cretVal"},
+	} {
+		_, err := Parse(argv)
+		if err == nil {
+			t.Errorf("Parse(%q) accepted a stray argument", argv)
+			continue
+		}
+		if strings.Contains(err.Error(), "S3cretVal") || strings.Contains(err.Error(), "stray-value") {
+			t.Errorf("error quotes the stray value: %v", err)
+		}
+	}
+}
+
+func TestParseOAuthURL(t *testing.T) {
+	t.Setenv("CAMUNDA_OAUTH_URL", "")
+	host := "https://bru-2.api.camunda.io/11111111-2222-3333-4444-555555555555"
+	creds := []string{"--mode", "full", "--client-id", "test-client-id", "--client-secret", "test-client-secret"}
+	for _, bad := range []string{"http://keycloak.internal:18080/auth/realms/camunda/protocol/openid-connect/token", "login.cloud.camunda.io/oauth/token"} {
+		if _, err := Parse(append([]string{"--host", host, "--oauth-url", bad}, creds...)); err == nil {
+			t.Errorf("full mode: --oauth-url %q should be rejected", bad)
+		}
+		cfg, err := Parse([]string{"--host", host, "--oauth-url", bad})
+		if err != nil {
+			t.Errorf("network mode: --oauth-url %q should only warn, got %v", bad, err)
+		} else if len(cfg.Target.Warnings) == 0 {
+			t.Errorf("network mode: --oauth-url %q should warn", bad)
+		}
+	}
+	cfg, err := Parse([]string{"--host", host, "--oauth-url", "https://idp.example.com/token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Target.Warnings) == 0 || !strings.Contains(cfg.Target.Warnings[len(cfg.Target.Warnings)-1], "idp.example.com") {
+		t.Errorf("a non-default OAuth host should produce a warning, got %q", cfg.Target.Warnings)
+	}
+	cfg, err = Parse([]string{"--host", host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Target.Warnings) != 0 {
+		t.Errorf("the default OAuth URL should not warn: %q", cfg.Target.Warnings)
+	}
+}
+
+func TestParseRejectsInsecureWithCredentialedHTTPSProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	host := "https://bru-2.api.camunda.io/11111111-2222-3333-4444-555555555555"
+	if _, err := Parse([]string{"--host", host, "--diagnostic-insecure-skip-verify", "--proxy", "https://u:Pr0xy-Pw9@proxy.corp.example:3129"}); err == nil {
+		t.Error("an https proxy with credentials must be refused under --diagnostic-insecure-skip-verify")
+	}
+	for _, ok := range []string{"http://u:Pr0xy-Pw9@proxy.corp.example:3128", "https://proxy.corp.example:3129"} {
+		if _, err := Parse([]string{"--host", host, "--diagnostic-insecure-skip-verify", "--proxy", ok}); err != nil {
+			t.Errorf("--proxy %s: %v", ok, err)
+		}
+	}
+}

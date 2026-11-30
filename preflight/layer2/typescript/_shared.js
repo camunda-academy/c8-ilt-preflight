@@ -23,14 +23,44 @@ const CONNECT_TIMEOUT_MS = 10000;
 
 // Matches inline URL credentials (scheme://user:pass@host) so they can be
 // masked out of any text before it's emitted (credentials embedded in a URL
-// must never reach output; mirrored from _shared.py's scrub_url_creds).
-const URL_CREDS_RE = /(\w+:\/\/)[^/@\s:]+:[^/@\s]+@/g;
+// must never reach output; mirrored from _shared.py's scrub_url_creds). The
+// userinfo ends at the last '@' before the first '/', so an unencoded '@'
+// inside a password is covered, while an '@' in a path
+// (https://nexus:8443/repository/npm/@scope/...) is not mistaken for one.
+const URL_CREDS_RE = /(\w+:\/\/)[^\s"'<>/@]*(?:@[^\s"'<>/@]*)*@/g;
+
+// Query parameters that commonly carry a credential (?apikey=..., &access_token=...):
+// a name ending in one of the keywords, or with the keyword as a separated part.
+const URL_SECRET_PARAM_RE = /([?&][A-Za-z0-9_.-]*(?:token|key|secret|password|passwd|pwd|auth|signature|sig)(?:[_.-][A-Za-z0-9_.-]*)?=)[^&#\s"'<>]+/gi;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function scrubUrlCreds(text) {
   if (!text) return text;
-  return String(text).replace(URL_CREDS_RE, '$1****:****@');
+  return String(text).replace(URL_CREDS_RE, '$1****:****@').replace(URL_SECRET_PARAM_RE, '$1****');
+}
+
+// Secrets only the probes themselves need. Package managers (npm) run code
+// from what they download, so they are started without these.
+const SECRET_ENV_NAMES = [
+  'CAMUNDA_CLIENT_SECRET',
+  'CAMUNDA_CLIENT_AUTH_CLIENTSECRET',
+  'ZEEBE_CLIENT_SECRET',
+  'CAMUNDA_BASIC_AUTH_PASSWORD',
+  'CAMUNDA_CLIENT_AUTH_PASSWORD',
+  'CAMUNDA_CONSOLE_CLIENT_SECRET',
+  'CAMUNDA_JAVA_TRUSTSTORE_PASSWORD',
+];
+
+/** A copy of the environment with SECRET_ENV_NAMES removed (in any case,
+ * since Windows environment names are case-insensitive). */
+function envWithoutSecrets() {
+  const drop = new Set(SECRET_ENV_NAMES.map((n) => n.toUpperCase()));
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!drop.has(k.toUpperCase())) env[k] = v;
+  }
+  return env;
 }
 
 function eprint(...args) {
@@ -117,14 +147,17 @@ function maskProxy(proxyUrl) {
   try {
     u = new URL(proxyUrl);
   } catch (e) {
-    return proxyUrl;
+    return '(proxy configured)';
   }
+  // Without a host ("user:pass@proxy:8080" parses as scheme "user:") the parse
+  // can't tell credentials from the address, so nothing of the value is repeated.
+  if (!u.hostname) return '(proxy configured)';
   if (u.username || u.password) {
     u.username = '****';
     u.password = '****';
     return u.toString();
   }
-  return proxyUrl;
+  return scrubUrlCreds(proxyUrl);
 }
 
 /**
@@ -155,7 +188,7 @@ function resolveApiHost() {
  *
  * This exists because the real Camunda TypeScript SDK does NOT tolerate the
  * exact string Camunda Console tells users to copy either -- verified
- * against the SDK's own config-hydration source (dist/chunk-4NRTES5E.js): it
+ * against the SDK's own config-hydration source (dist/chunk-3RLQY27U.js in 10.2.1): it
  * only appends '/v2' when the path doesn't already end in it, with no UUID
  * extraction or stray-segment stripping.
  * Console's copy-paste form embeds a stray ':443' path segment
@@ -522,6 +555,7 @@ module.exports = {
   RUNTIME,
   CONNECT_TIMEOUT_MS,
   scrubUrlCreds,
+  envWithoutSecrets,
   eprint,
   fragment,
   crashFragment,

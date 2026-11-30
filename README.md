@@ -140,7 +140,13 @@ are, and this table is not guaranteed to stay exhaustive.
   conservative about what it includes: secrets are refused outright rather
   than masked, a client ID is masked, and local file paths / a detected
   proxy's hostname or IP are masked by default (`--unmasked-hostnames` opts
-  back in when someone is actively diagnosing a proxy issue).
+  back in when someone is actively diagnosing a proxy issue). The command
+  line a result was produced with is recorded under the same rules: secret
+  flag values are replaced by a placeholder, URL credentials are removed, and
+  the proxy host is hidden unless `--unmasked-hostnames` was given. The text
+  of every check and runtime probe (including a crashed probe's error
+  output) and the console warnings and errors are censored the same way,
+  since they get shared too.
 - **A probe that checks the real SDK checks it unmodified.** Where an SDK
   ignores a proxy or a CA setting, the probe does not quietly fix that for
   itself: it runs the SDK the way an unmodified application would, and says

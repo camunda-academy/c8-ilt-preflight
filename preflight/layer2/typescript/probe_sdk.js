@@ -21,13 +21,13 @@
  *  - A version RANGE (e.g. "^9") is deliberately avoided here: this
  *    project's security policy forbids ranges for auto-install (a range lets
  *    a future compromised release in silently -- same reasoning as Python's
- *    exact SDK_VERSION pin). The registry exposes three dist-tags:
- *    "8-stable" (8.8.5), "latest" (9.1.4, the current stable release), and
- *    "alpha" (10.0.0-alpha.27, prerelease, not used). Pinned exactly to
- *    9.1.4 below.
+ *    exact SDK_VERSION pin). The registry's dist-tags: "latest" (10.2.1,
+ *    the current stable release), "9-stable" and "8-stable" (the previous
+ *    server lines), and "alpha" (11.0.0-alpha.x, prerelease, not used).
+ *    Pinned exactly to 10.2.1 below.
  *  - The SDK's major version tracks the Camunda SERVER's minor version
- *    (SDK 9.y.z <-> Camunda 8.9 -- see the package's own README), so 9.1.4 is
- *    the right major for this project's target server line.
+ *    (SDK 10.y.z <-> Camunda 8.10 -- see the package's own README), so 10.2.1
+ *    is the right major for this project's target server line.
  *  - package.json declares "engines": {"node": ">=22"}, but the README says
  *    "Node 20+ (native fetch & File)" -- the two disagree. engines.node is
  *    npm's own install-time-enforced contract, so treat Node 22+ as the real
@@ -48,8 +48,11 @@
  * that silently SKIPs answers nothing; a SKIP sitting among PASS lines reads
  * as "fine" to a participant scanning the output. The cost is an `npm ci` on
  * first run, which on a blocked network fails fast and is itself diagnostic):
- *   `npm ci` runs in this directory (using the committed lockfile) if the SDK
- *   isn't already resolvable, then this proceeds. --no-install, or
+ *   `npm ci` runs in this directory (using the committed lockfile) if the
+ *   pinned SDK version isn't already resolvable -- a different version left
+ *   in node_modules by an earlier release of this tool is replaced, since a
+ *   check of that one would not be a check of the pinned SDK -- then this
+ *   proceeds. --no-install, or
  *   CAMUNDA_SDK_AUTO_INSTALL=0, opts out for a machine where writing into
  *   node_modules is unwanted; the Go binary spells the same thing
  *   --no-sdk-install. If installation is disabled or fails, this emits a SKIP
@@ -58,7 +61,7 @@
  *
  * ---------------------------------------------------------------------------
  * Trust-store nuance, read from the SDK's own published source
- * (dist/chunk-4NRTES5E.js in the 9.1.4 tarball): every request goes through
+ * (dist/chunk-3RLQY27U.js in the 10.2.1 tarball): every request goes through
  * `opts.fetch ?? globalThis.fetch`, i.e. Node's built-in fetch (undici), which
  * verifies against Node's default root certificates plus whatever
  * NODE_EXTRA_CA_CERTS added at process start.
@@ -105,7 +108,7 @@
  * SDK's config hydration auto-upgrades CAMUNDA_AUTH_STRATEGY from its NONE
  * default to OAUTH the moment CAMUNDA_CLIENT_ID/CAMUNDA_CLIENT_SECRET are
  * present in the environment -- even if CAMUNDA_AUTH_STRATEGY was never set
- * at all (source: chunk-4NRTES5E.js's config-hydration step). A network-mode
+ * at all (source: chunk-3RLQY27U.js's config-hydration step). A network-mode
  * run that merely leaves auth unconfigured would silently authenticate if
  * credentials happen to be in the shell (e.g. left over from an earlier
  * full-mode run). This probe defeats that by explicitly passing
@@ -116,12 +119,15 @@
  */
 
 const { execFileSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
 
 const {
   buildTrustContext,
   classifyTransportError,
   clusterEdgeDetail,
   crashFragment,
+  envWithoutSecrets,
   eprint,
   errorChain,
   fragment,
@@ -135,7 +141,7 @@ const {
 } = require('./_shared');
 
 const SDK_NAME = '@camunda8/orchestration-cluster-api';
-const SDK_VERSION = '9.1.4';
+const SDK_VERSION = '10.2.1';
 const SDK_SPEC = SDK_NAME + '@' + SDK_VERSION;
 const INSTALL_TIMEOUT_MS = 90000;
 const REQUEST_TIMEOUT_MS = 15000;
@@ -156,12 +162,30 @@ function autoInstallEnabled() {
   return !(v === '0' || v === 'false' || v === 'no' || v === 'off');
 }
 
-function sdkResolvable() {
-  try {
-    require.resolve(SDK_NAME);
-    return true;
-  } catch (e) {
-    return false;
+/**
+ * The version of the SDK that require() would load from a node_modules folder
+ * at or above this directory, or null when there is none. Found the way Node
+ * looks up a bare package name, but with plain file reads: asking Node's
+ * module system (require.resolve) would make it cache the package's
+ * package.json, and after `npm ci` replaces an older version, require() would
+ * then resolve the new code against the OLD package.json -- the 10.x package
+ * imports '#platform', which the 9.x package.json does not map, and loading
+ * fails with "Cannot find module '#platform'".
+ */
+function installedSdkVersion() {
+  let dir = __dirname;
+  for (;;) {
+    const pkgFile = path.join(dir, 'node_modules', ...SDK_NAME.split('/'), 'package.json');
+    if (fs.existsSync(pkgFile)) {
+      try {
+        return String(JSON.parse(fs.readFileSync(pkgFile, 'utf8')).version || '');
+      } catch (e) {
+        return '';
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
   }
 }
 
@@ -169,13 +193,30 @@ function sdkResolvable() {
  * Attempt `npm ci` against the committed lockfile (hash-verified, exact
  * versions -- see the module doc comment). Returns an error string, or null
  * on success.
+ *
+ * `npm ci` deletes node_modules before it installs, so an existing
+ * node_modules (an older SDK from an earlier release of this tool) is moved
+ * aside first and put back if the install fails: a blocked registry must not
+ * cost a working, if older, SDK.
  */
 function installSdk() {
   const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const modules = path.join(__dirname, 'node_modules');
+  const previous = modules + '.prev';
+  let movedAside = false;
+  if (fs.existsSync(modules)) {
+    fs.rmSync(previous, { recursive: true, force: true });
+    fs.renameSync(modules, previous);
+    movedAside = true;
+  }
   eprint('[typescript sdk-probe] installing ' + SDK_SPEC + " via `npm ci` against the committed, hash-verified lockfile...");
   try {
-    execFileSync(npmCmd, ['ci', '--no-audit', '--no-fund'], {
+    // --ignore-scripts: no package's install script runs. None of the locked
+    // packages has one today, and a later version adding one should not get to
+    // run code during a connectivity check.
+    execFileSync(npmCmd, ['ci', '--no-audit', '--no-fund', '--ignore-scripts'], {
       cwd: __dirname,
+      env: envWithoutSecrets(),
       timeout: INSTALL_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'pipe'],
       // Windows: spawning "npm.cmd" directly via execFileSync can fail with
@@ -185,9 +226,14 @@ function installSdk() {
       // harmless on POSIX where "npm" is a real executable.
       shell: process.platform === 'win32',
     });
+    if (movedAside) fs.rmSync(previous, { recursive: true, force: true });
     return null;
   } catch (e) {
-    const tail = String((e.stderr && e.stderr.toString()) || (e.stdout && e.stdout.toString()) || e.message || e);
+    if (movedAside) {
+      fs.rmSync(modules, { recursive: true, force: true });
+      fs.renameSync(previous, modules);
+    }
+    const tail = String((e.stderr && e.stderr.toString()) || (e.stdout && e.stdout.toString()) || e.message || e).trim();
     return tail.length > 400 ? tail.slice(-400) : tail;
   }
 }
@@ -681,8 +727,23 @@ async function main() {
   // detectNodeEnvProxy.
   const envProxy = detectNodeEnvProxy();
 
-  if (!sdkResolvable()) {
-    if (!autoInstallEnabled()) {
+  const installed = installedSdkVersion();
+  // Appended to every SDK fragment's detail when the check runs with a version
+  // other than the pinned one, so the result file says so -- stderr alone
+  // reaches the operator only when the probe crashes.
+  let versionNote = '';
+  const notePinned = (why) => {
+    const which = SDK_NAME + ' ' + (installed || '(unknown version)');
+    eprint('[typescript sdk-probe] this check uses the installed ' + which + ', not the pinned ' + SDK_VERSION + ': ' + why);
+    versionNote = ' (Checked with the installed ' + which + ', not the pinned ' + SDK_VERSION + ': ' + why + '.)';
+  };
+
+  if (installed !== SDK_VERSION) {
+    if (!autoInstallEnabled() && installed !== null) {
+      // Opted out of installing, but some version is there: check with that one
+      // rather than not at all, and say which one it was.
+      notePinned('the automatic install is disabled');
+    } else if (!autoInstallEnabled()) {
       console.log(
         JSON.stringify(
           fragment(
@@ -700,31 +761,38 @@ async function main() {
         )
       );
       return 0;
-    }
-
-    const installErr = installSdk();
-    if (installErr) {
-      console.log(
-        JSON.stringify(
-          fragment(
-            'sdk',
-            'SKIP',
-            'OK',
-            'auto-install of the Camunda TypeScript SDK failed -- ' +
-              installErr +
-              '. Install manually: (cd "' +
-              __dirname +
-              '" && npm ci)'
+    } else {
+      const installErr = installSdk();
+      if (installErr && installed !== null) {
+        // The older SDK was put back (see installSdk): check with it.
+        eprint('[typescript sdk-probe] npm ci failed: ' + installErr);
+        notePinned('installing it failed -- often a corporate npm registry or proxy blocking registry.npmjs.org');
+      } else if (installErr) {
+        console.log(
+          JSON.stringify(
+            fragment(
+              'sdk',
+              'SKIP',
+              'OK',
+              'auto-install of the Camunda TypeScript SDK failed -- ' +
+                installErr +
+                '. Install manually: (cd "' +
+                __dirname +
+                '" && npm ci)'
+            )
           )
-        )
-      );
-      return 0;
+        );
+        return 0;
+      } else {
+        const after = installedSdkVersion();
+        if (after !== SDK_VERSION) {
+          const why = after === null ? 'still failed to resolve' : 'resolves to version ' + (after || '(unknown)') + ', not ' + SDK_VERSION;
+          console.log(JSON.stringify(fragment('sdk', 'SKIP', 'OK', 'npm reported a successful install but the SDK ' + why)));
+          return 0;
+        }
+        eprint('[typescript sdk-probe] installed ' + SDK_SPEC);
+      }
     }
-    if (!sdkResolvable()) {
-      console.log(JSON.stringify(fragment('sdk', 'SKIP', 'OK', 'npm reported a successful install but the SDK still failed to resolve')));
-      return 0;
-    }
-    eprint('[typescript sdk-probe] installed ' + SDK_SPEC);
   }
 
   // Defense-in-depth (mirrors probe_sdk.py's contextlib.redirect_stdout
@@ -745,6 +813,7 @@ async function main() {
   const fragments = await runChecks(sdkModule, envProxy);
   let exitCode = 0;
   for (const frag of fragments) {
+    if (versionNote && (frag.target || '').includes('(sdk ')) frag.detail += versionNote;
     console.log(JSON.stringify(frag));
     if (!['PASS', 'WARN', 'SKIP'].includes(frag.verdict)) exitCode = 1;
   }

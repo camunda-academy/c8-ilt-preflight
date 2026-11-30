@@ -107,3 +107,16 @@ func TestRegionPrecedence(t *testing.T) {
 		t.Error("expected a warning about the region conflict, got none")
 	}
 }
+
+func TestResolveRejectsNonSlugRegion(t *testing.T) {
+	const id = "11111111-2222-3333-4444-555555555555"
+	for _, region := range []string{"attacker.example/#", "bru-2\r\nX-Injected: 1", "bru 2", "bru-2."} {
+		if _, err := Resolve(Inputs{Region: region, ClusterID: id}); err == nil {
+			t.Errorf("region %q should be rejected", region)
+		}
+	}
+	tg, err := Resolve(Inputs{Region: "BRU-2", ClusterID: id})
+	if err != nil || tg.APIHost != "bru-2.api.camunda.io" {
+		t.Errorf("upper-case region should be normalized, got %q, %v", tg.APIHost, err)
+	}
+}

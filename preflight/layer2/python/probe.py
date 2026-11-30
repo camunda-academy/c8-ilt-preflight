@@ -29,7 +29,7 @@ import socket
 import ssl
 import sys
 import time
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from _shared import (
     RUNTIME,
@@ -114,7 +114,10 @@ def connect_via_proxy(proxy_url, host, port, timeout):
 
     request_lines = ["CONNECT %s:%d HTTP/1.1" % (host, port), "Host: %s:%d" % (host, port)]
     if p.username:
-        cred = base64.b64encode(("%s:%s" % (p.username, p.password or "")).encode()).decode()
+        # urlparse leaves the userinfo percent-encoded (p%40ss for p@ss), which
+        # is how a password with special characters has to be written in a URL.
+        cred = "%s:%s" % (unquote(p.username), unquote(p.password or ""))
+        cred = base64.b64encode(cred.encode()).decode()
         request_lines.append("Proxy-Authorization: Basic %s" % cred)
     request = "\r\n".join(request_lines) + "\r\n\r\n"
     sock.sendall(request.encode())

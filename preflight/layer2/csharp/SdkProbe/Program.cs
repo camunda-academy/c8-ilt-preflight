@@ -12,11 +12,10 @@
 //
 // ---------------------------------------------------------------------------
 // Package/version - see SdkProbe.csproj's own comment for the details
-// (Camunda.Orchestration.Sdk, exact-pinned 9.2.0; a 10.0.0 stable exists on
-// NuGet but is unlisted).
+// (Camunda.Orchestration.Sdk, exact-pinned 10.2.0).
 //
 // Client construction / methods, verified against the real SDK's source at
-// git tag v9.2.0 (CamundaClient.cs, Generated/CamundaClient.Generated.cs):
+// git tag v10.2.0 (CamundaClient.cs, Generated/CamundaClient.Generated.cs):
 //   - CamundaClient.Create(CamundaOptions?) constructs the client.
 //   - GetTopologyAsync() returns TopologyResponse with a Brokers list,
 //     matching this tool's convention.
@@ -49,9 +48,8 @@
 //       default the Go binary uses (Java's raw SDK has NO built-in default at
 //       all and crashes without it - not the case here).
 //   CAMUNDA_MTLS_CA_PATH      the SAME env var name Go/Python/TypeScript read
-//       (verified in the SDK's own README + ConfigurationHydrator.cs) - unlike
-//       Java (CAMUNDA_CA_CERTIFICATE_PATH, a different name needing its own
-//       mismatch WARN), there is no name trap for C# either.
+//       (verified in the SDK's own README + ConfigurationHydrator.cs); the
+//       Java client reads it too since 8.10.
 //
 // Trust-store nuance for this tier - see Shared.cs's TrustContext doc comment
 // for the full details: the real SDK's TlsHelper.BuildHandler
@@ -107,7 +105,7 @@ using CamundaPreflight;
 using Microsoft.Extensions.Logging.Abstractions;
 
 const string Usage = "Layer 2 SDK-snippet confirmation -- C#/.NET.\n" +
-    "Requires Camunda.Orchestration.Sdk 9.2.0 - see run.sh/run.cmd or CAMUNDA_SDK_AUTO_INSTALL.\n" +
+    "Requires Camunda.Orchestration.Sdk 10.2.0 - see run.sh/run.cmd or CAMUNDA_SDK_AUTO_INSTALL.\n" +
     "Supported env vars are listed in this probe's source header.";
 
 if (Array.IndexOf(args, "-h") >= 0 || Array.IndexOf(args, "--help") >= 0)

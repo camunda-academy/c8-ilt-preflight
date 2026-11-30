@@ -8,6 +8,9 @@ rem (mandatory, SDK-free trust check) and probe_sdk.py (tier 2, the real SDK
 rem confirmation -- SKIPs cleanly if the SDK isn't installed and auto-install
 rem isn't enabled). Runs the second even if the first reports a FAIL.
 setlocal enabledelayedexpansion
+rem A bare command name (javac, node, python, dotnet, mvn) must come from PATH,
+rem never from the folder the tool was started in.
+set "NoDefaultCurrentDirectoryInExePath=1"
 set "DIR=%~dp0"
 set "PYEXE="
 set "PYARGS="

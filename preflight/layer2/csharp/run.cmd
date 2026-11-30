@@ -16,6 +16,9 @@ rem prints its own progress lines to stdout by default, which would otherwise
 rem corrupt that channel on every run. Only the final `dotnet <tier>.dll`
 rem invocation's stdout is left unredirected.
 setlocal enabledelayedexpansion
+rem A bare command name (javac, node, python, dotnet, mvn) must come from PATH,
+rem never from the folder the tool was started in.
+set "NoDefaultCurrentDirectoryInExePath=1"
 set "DIR=%~dp0"
 
 rem Which dotnet to use. CAMUNDA_DOTNET_BIN (set by the launcher from
@@ -61,7 +64,7 @@ if not defined SDK_MAJOR (
 set RC=0
 
 rem --- Tier 1: native trust probe (mandatory, zero NuGet dependencies) ---
-call "%DOTNET%" build "%DIR%Probe\Probe.csproj" -c Release -o "%DIR%Probe\out" --nologo -v quiet 1>&2
+call :dotnetWithoutSecrets build "%DIR%Probe\Probe.csproj" -c Release -o "%DIR%Probe\out" --nologo -v quiet 1>&2
 if %ERRORLEVEL%==0 (
   call "%DOTNET%" "%DIR%Probe\out\Probe.dll" %*
   if not !ERRORLEVEL!==0 set RC=1
@@ -110,7 +113,7 @@ goto :scanArgs
 set RESTORE_FAILED=0
 if not exist "%SDK_ASSETS%" if "%AUTO_INSTALL%"=="1" if !SDK_MAJOR! GEQ 8 (
   echo [csharp sdk-probe] restoring Camunda.Orchestration.Sdk via 'dotnet restore --locked-mode' against the committed packages.lock.json ^(first run only, cached after^)... 1>&2
-  call "%DOTNET%" restore "%DIR%SdkProbe\SdkProbe.csproj" --locked-mode 1>&2
+  call :dotnetWithoutSecrets restore "%DIR%SdkProbe\SdkProbe.csproj" --locked-mode 1>&2
   if not !ERRORLEVEL!==0 set RESTORE_FAILED=1
 )
 
@@ -130,7 +133,7 @@ if !SDK_MAJOR! LSS 8 (
   rem in Java's run.cmd -- avoided here from the start.
   echo {"runtime":"csharp","trustStoreExercised":"","target":"sdk","verdict":"SKIP","errorClass":"OK","detail":"Camunda.Orchestration.Sdk auto-install failed (dotnet restore --locked-mode) -- see stderr above; this is often a corporate NuGet mirror/proxy blocking nuget.org, or a lock-file hash mismatch. Manual install: dotnet restore layer2/csharp/SdkProbe/SdkProbe.csproj --locked-mode"}
 ) else if exist "%SDK_ASSETS%" (
-  call "%DOTNET%" build "%DIR%SdkProbe\SdkProbe.csproj" -c Release -o "%DIR%SdkProbe\out" --nologo -v quiet 1>&2
+  call :dotnetWithoutSecrets build "%DIR%SdkProbe\SdkProbe.csproj" -c Release -o "%DIR%SdkProbe\out" --nologo -v quiet 1>&2
   if !ERRORLEVEL!==0 (
     call "%DOTNET%" "%DIR%SdkProbe\out\SdkProbe.dll" %*
     if not !ERRORLEVEL!==0 set RC=1
@@ -143,3 +146,12 @@ if !SDK_MAJOR! LSS 8 (
 )
 
 exit /b %RC%
+
+rem Restore and build run code from downloaded packages (MSBuild targets);
+rem only the probes themselves need the cluster credentials, so those two
+rem steps run without them. setlocal confines the cleared values to this call.
+:dotnetWithoutSecrets
+setlocal
+for %%V in (CAMUNDA_CLIENT_SECRET CAMUNDA_CLIENT_AUTH_CLIENTSECRET ZEEBE_CLIENT_SECRET CAMUNDA_BASIC_AUTH_PASSWORD CAMUNDA_CLIENT_AUTH_PASSWORD CAMUNDA_CONSOLE_CLIENT_SECRET CAMUNDA_JAVA_TRUSTSTORE_PASSWORD) do set "%%V="
+call "%DOTNET%" %*
+exit /b !ERRORLEVEL!

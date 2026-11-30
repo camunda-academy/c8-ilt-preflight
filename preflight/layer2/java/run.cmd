@@ -9,6 +9,9 @@ rem (mandatory, SDK-free trust check) and SdkProbe.java (tier 2, the real
 rem vanilla camunda-client-java confirmation -- SKIPs cleanly if Maven/the
 rem dependency isn't available). Runs the second even if the first FAILs.
 setlocal enabledelayedexpansion
+rem A bare command name (javac, node, python, dotnet, mvn) must come from PATH,
+rem never from the folder the tool was started in.
+set "NoDefaultCurrentDirectoryInExePath=1"
 set "DIR=%~dp0"
 set "OUT=%DIR%out"
 
@@ -127,7 +130,10 @@ rem version that could not be read would block a JDK that is very likely fine.
 set "MIN_JDK=10"
 set "JDK_VER="
 set "JDK_MAJOR="
-for /f "usebackq tokens=2" %%V in (`"!JAVAC!" -version 2^>^&1`) do if not defined JDK_VER set "JDK_VER=%%V"
+rem Only the "javac <version>" line counts: the JVM may print "Picked up
+rem JAVA_TOOL_OPTIONS: ..." before it. Filtered here rather than with a pipe,
+rem which would break cmd.exe's handling of the quoted javac path.
+for /f "usebackq tokens=1,2" %%A in (`"!JAVAC!" -version 2^>^&1`) do if "%%A"=="javac" if not defined JDK_VER set "JDK_VER=%%B"
 if defined JDK_VER (
   for /f "tokens=1,2 delims=._" %%A in ("!JDK_VER!") do (
     if "%%A"=="1" (set "JDK_MAJOR=%%B") else (set "JDK_MAJOR=%%A")
@@ -195,6 +201,7 @@ rem wildcard is JVM-expanded, has no length limit, and needs no separator
 rem handling. ---
 set "SDK_DIR=%DIR%sdk"
 set "SDK_LIB=%SDK_DIR%\lib"
+set "SDK_VERSION=8.10.12"
 
 rem Fetching the pinned SDK is the DEFAULT, and opting out is explicit. A tier
 rem that silently SKIPs answers nothing about whether the real client reaches
@@ -238,10 +245,26 @@ rem when that fails and a proxy is configured, retries once with Maven Central
 rem plus that proxy -- Maven reads neither --proxy nor HTTPS_PROXY. It also
 rem hands Maven the --trust-ca / --java-truststore trust store. The plain mvn
 rem call is the fallback for a DepCheck that did not compile.
+rem
+rem A lib\ holding jars but not the pinned SDK version comes from an earlier
+rem release of this tool that ran in the same folder, or was filled by hand. It
+rem is refetched when a fetch is possible. The old jars are moved aside first
+rem -- copy-dependencies would otherwise add the new jars next to them, and the
+rem classpath wildcard would load both -- and put back if the fetch fails, so a
+rem broken mirror never costs a working jar set. Without Maven, or with the
+rem fetch turned off, whatever jars are there are used, as before. SdkProbe
+rem gets the pinned version (CAMUNDA_JAVA_SDK_PIN) and says when it ran with
+rem another.
+set "SDK_PREV=%SDK_DIR%\lib.prev"
 set MVN_FAILED=0
-if not exist "%SDK_LIB%\*.jar" if "%AUTO_INSTALL%"=="1" (
+if not exist "%SDK_LIB%\camunda-client-java-%SDK_VERSION%.jar" if "%AUTO_INSTALL%"=="1" (
   where mvn >nul 2>nul
   if !ERRORLEVEL!==0 (
+    if exist "%SDK_PREV%" rmdir /s /q "%SDK_PREV%"
+    if exist "%SDK_LIB%\*.jar" (
+      mkdir "%SDK_PREV%"
+      move /y "%SDK_LIB%\*.jar" "%SDK_PREV%\" >nul
+    )
     if not exist "%SDK_LIB%" mkdir "%SDK_LIB%"
     (
       echo ^<project xmlns="http://maven.apache.org/POM/4.0.0"^>
@@ -249,12 +272,12 @@ if not exist "%SDK_LIB%\*.jar" if "%AUTO_INSTALL%"=="1" (
       echo   ^<groupId^>local^</groupId^>^<artifactId^>probe^</artifactId^>^<version^>1.0^</version^>
       echo   ^<dependencies^>
       echo     ^<dependency^>
-      echo       ^<groupId^>io.camunda^</groupId^>^<artifactId^>camunda-client-java^</artifactId^>^<version^>8.9.15^</version^>
+      echo       ^<groupId^>io.camunda^</groupId^>^<artifactId^>camunda-client-java^</artifactId^>^<version^>%SDK_VERSION%^</version^>
       echo     ^</dependency^>
       echo   ^</dependencies^>
       echo ^</project^>
     ) > "%SDK_DIR%\pom.xml"
-    echo [java sdk-probe] resolving io.camunda:camunda-client-java:8.9.15 via Maven ^(first run only, cached after^)... 1>&2
+    echo [java sdk-probe] resolving io.camunda:camunda-client-java:%SDK_VERSION% via Maven ^(first run only, cached after^)... 1>&2
     if "!DEPCHECK_OK!"=="1" (
       "!JAVA!" -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp "%OUT%" DepCheck --fetch-sdk "%SDK_DIR%"
       set "FETCH_RC=!ERRORLEVEL!"
@@ -265,33 +288,45 @@ if not exist "%SDK_LIB%\*.jar" if "%AUTO_INSTALL%"=="1" (
       )
     ) else (
       pushd "%SDK_DIR%"
-      call mvn -q -B dependency:copy-dependencies -DoutputDirectory=lib 1>&2
+      call :mvnWithoutSecrets -q -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory=lib 1>&2
       if not !ERRORLEVEL!==0 set MVN_FAILED=1
       popd
     )
+    if exist "%SDK_LIB%\camunda-client-java-%SDK_VERSION%.jar" (
+      if exist "%SDK_PREV%" rmdir /s /q "%SDK_PREV%"
+    ) else if exist "%SDK_PREV%" (
+      if exist "%SDK_LIB%\*.jar" del /q "%SDK_LIB%\*.jar" >nul 2>nul
+      move /y "%SDK_PREV%\*.jar" "%SDK_LIB%\" >nul
+      rmdir /s /q "%SDK_PREV%"
+      echo [java sdk-probe] fetching io.camunda:camunda-client-java:%SDK_VERSION% failed; using the jars that were already in sdk/lib 1>&2
+    )
   )
+)
+
+rem Maven WAS run and FAILED to resolve -- accurate remediation points at the
+rem mirror/network, NOT "install Maven". WARN, not FAIL: this optional SDK tier
+rem can't isolate mirror-down vs 401 vs artifact-missing vs Central-blocked --
+rem the dedicated Maven dependency-resolution check does that, so defer to it.
+rem Reported even when older jars were put back and the check below still runs
+rem with them. No parentheses in the detail string: unescaped '(' / ')' break
+rem echo inside a batch parenthesized block.
+if "!MVN_FAILED!"=="1" (
+  echo {"runtime":"java","trustStoreExercised":"","target":"maven-dependency-resolution","verdict":"WARN","errorClass":"MAVEN_RESOLVE_FAIL","detail":"Maven is installed and ran but could NOT resolve io.camunda:camunda-client-java:8.10.12 -- this is NOT a missing-Maven problem. Likely a corporate Maven mirror such as Nexus or Artifactory that cannot serve the Camunda artifacts -- missing, stale, or 401 -- or a proxy blocking Maven Central. This blocks building the training exercises regardless of cluster connectivity. See the mvn output on stderr above; run the dedicated Maven dependency-resolution check to isolate Central vs mirror."}
 )
 
 if exist "%SDK_LIB%\*.jar" (
   "!JAVAC!" -encoding UTF-8 -cp "%SDK_LIB%\*" -d "%OUT%" "%DIR%SdkProbe.java" "%DIR%Shared.java"
   if !ERRORLEVEL!==0 (
+    set "CAMUNDA_JAVA_SDK_PIN=%SDK_VERSION%"
     "!JAVA!" -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp "%OUT%;%SDK_LIB%\*" SdkProbe %*
     if not !ERRORLEVEL!==0 set RC=1
   ) else (
     echo javac compile of SdkProbe.java failed against resolved classpath 1>&2
     set RC=1
   )
-) else if "!MVN_FAILED!"=="2" (
-  rem Already reported by DepCheck --fetch-sdk -- see MVN_FAILED above.
-  set MVN_FAILED=2
-) else if "!MVN_FAILED!"=="1" (
-  rem Maven WAS run and FAILED to resolve -- accurate remediation points at the
-  rem mirror/network, NOT "install Maven". WARN, not FAIL: this optional SDK tier
-  rem can't isolate mirror-down vs 401 vs artifact-missing vs Central-blocked --
-  rem the dedicated Maven dependency-resolution check does that, so defer to it.
-  rem No parentheses in the detail string: unescaped '(' / ')' break echo inside
-  rem a batch parenthesized block.
-  echo {"runtime":"java","trustStoreExercised":"","target":"maven-dependency-resolution","verdict":"WARN","errorClass":"MAVEN_RESOLVE_FAIL","detail":"Maven is installed and ran but could NOT resolve io.camunda:camunda-client-java:8.9.15 -- this is NOT a missing-Maven problem. Likely a corporate Maven mirror such as Nexus or Artifactory that cannot serve the Camunda artifacts -- missing, stale, or 401 -- or a proxy blocking Maven Central. This blocks building the training exercises regardless of cluster connectivity. See the mvn output on stderr above; run the dedicated Maven dependency-resolution check to isolate Central vs mirror."}
+) else if not "!MVN_FAILED!"=="0" (
+  rem Already reported -- by DepCheck --fetch-sdk (2) or the WARN above (1).
+  set MVN_FAILED=!MVN_FAILED!
 ) else (
   rem Static, safe JSON -- SKIP, not FAIL: Maven was not run (absent, or
   rem auto-install not opted in), nothing to report yet. The mandatory native
@@ -314,3 +349,12 @@ if "!DEPCHECK_OK!"=="1" (
 )
 
 exit /b %RC%
+
+rem Maven runs code from what it downloads (plugins); only the probes themselves
+rem need the cluster credentials, so this fallback fetch runs without them.
+rem setlocal confines the cleared values to this call.
+:mvnWithoutSecrets
+setlocal
+for %%V in (CAMUNDA_CLIENT_SECRET CAMUNDA_CLIENT_AUTH_CLIENTSECRET ZEEBE_CLIENT_SECRET CAMUNDA_BASIC_AUTH_PASSWORD CAMUNDA_CLIENT_AUTH_PASSWORD CAMUNDA_CONSOLE_CLIENT_SECRET CAMUNDA_JAVA_TRUSTSTORE_PASSWORD) do set "%%V="
+call mvn %*
+exit /b !ERRORLEVEL!

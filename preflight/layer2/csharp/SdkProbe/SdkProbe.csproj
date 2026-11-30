@@ -7,16 +7,14 @@
     source:
       - Camunda.Orchestration.Sdk is the current Camunda 8 C#/.NET SDK
         (github.com/camunda/orchestration-cluster-api-csharp).
-      - Pinned exactly to 9.2.0 below. This project's hard security policy is
+      - Pinned exactly to 10.2.0 below. This project's hard security policy is
         exact-pinned auto-installed dependencies only, never a range: a range
-        lets a future compromised release in silently. The NuGet registry's
-        listed versions top out at 9.2.0 (published 2026-08-05). A 10.0.0
-        stable WAS published on NuGet but is UNLISTED (published date
-        1900-01-01, listed:false via the registration API) - superseded by the
-        10.0.0-alpha.x prerelease line, which targets Camunda 8.10. Per the
-        SDK's own README: "SDK version n.y.z -> server version 8.n", so 9.y.z
-        is the correct major for this project's 8.9 target, matching the v9.2.0
-        git tag exactly.
+        lets a future compromised release in silently. 10.2.0 (published
+        2026-11-30) is the newest listed stable release; 10.0.0 itself is
+        UNLISTED on NuGet (listed:false via the registration API), the 10.x
+        line starts at 10.0.1. Per the SDK's own README: "SDK version n.y.z ->
+        server version 8.n", so 10.y.z is the correct major for this project's
+        8.10 target, matching the v10.2.0 git tag exactly.
       - TargetFramework is deliberately FIXED here, unlike Probe.csproj which
         derives it from the installed SDK. Two reasons pull this way:
         packages.lock.json records its resolved graph per target framework, and
@@ -52,10 +50,14 @@
          lock file - the same guarantee "npm ci" gives, npm's
          lockfile-and-integrity mechanism translated to the NuGet idiom. -->
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- Every restore enforces the lock file, not only the explicit
+         auto-install step: "dotnet build" restores implicitly, and without
+         this it would quietly accept a graph that differs from the lock. -->
+    <RestoreLockedMode>true</RestoreLockedMode>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Camunda.Orchestration.Sdk" Version="9.2.0" />
+    <PackageReference Include="Camunda.Orchestration.Sdk" Version="10.2.0" />
   </ItemGroup>
 
   <ItemGroup>

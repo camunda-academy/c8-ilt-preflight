@@ -53,8 +53,9 @@ type Config struct {
 	// JavaTrustStorePath/Password: --java-truststore / CAMUNDA_JAVA_TRUSTSTORE.
 	// Java-specific alternative to --trust-ca: a path to a JKS/PKCS12 truststore file,
 	// applied by the Java probes as -Djavax.net.ssl.trustStore before any SSL
-	// work. Unlike CAMUNDA_CA_CERTIFICATE_PATH (which REPLACES the trust store
-	// entirely), an operator can build this
+	// work. Unlike a Java CA path (CAMUNDA_MTLS_CA_PATH or the older
+	// CAMUNDA_CA_CERTIFICATE_PATH, which REPLACE the trust store entirely), an
+	// operator can build this
 	// file as a copy of cacerts with a corporate CA merged in via keytool, so
 	// public CAs stay trusted. Ignored (with a WARN) if CAMUNDA_CA_CERTIFICATE_PATH
 	// is also set. Password is a secret — never seeded into a flag default (see
@@ -111,6 +112,10 @@ type Config struct {
 	DiagnosticInsecureSkipVerify bool
 
 	Target hostset.Target
+
+	// redactedArgs is argv with every value censored for the result file; see
+	// commandline.go and CommandLine.
+	redactedArgs []string
 }
 
 // Parse reads flags + environment and resolves the full configuration.
@@ -132,7 +137,7 @@ func Parse(argv []string) (*Config, error) {
 
 	clientID := fs.String("client-id", "", "OAuth client id — presence triggers full mode (env: CAMUNDA_CLIENT_ID)")
 	clientSecret := fs.String("client-secret", "", "OAuth client secret (env: CAMUNDA_CLIENT_SECRET)")
-	oauthURL := fs.String("oauth-url", "https://login.cloud.camunda.io/oauth/token", "OAuth token endpoint (env: CAMUNDA_OAUTH_URL)")
+	oauthURL := fs.String("oauth-url", "https://login.cloud.camunda.io/oauth/token", "OAuth token endpoint, must be https (env: CAMUNDA_OAUTH_URL)")
 	audience := fs.String("audience", "zeebe.camunda.io", "OAuth token audience (env: CAMUNDA_TOKEN_AUDIENCE)")
 
 	modeFlag := fs.String("mode", "", "network|full (default: network -- full is opt-in, never auto-detected from credential presence)")
@@ -168,8 +173,26 @@ func Parse(argv []string) (*Config, error) {
 	diagnosticInsecure := fs.Bool("diagnostic-insecure-skip-verify", false,
 		"DIAGNOSTIC ONLY. Never a real fix. Skips TLS verification for the raw inspection stage's own troubleshooting output. Do not use this as a workaround.")
 
-	if err := fs.Parse(argv); err != nil {
+	// The flag package prints its own error, verbatim, before returning it,
+	// and that text can quote a mistyped secret (---client-secret=...). Collect
+	// that output and print it censored instead; the usage text itself only
+	// contains static defaults.
+	var flagOut strings.Builder
+	fs.SetOutput(&flagOut)
+	err := fs.Parse(argv)
+	if flagOut.Len() > 0 {
+		fmt.Fprint(os.Stderr, CensorMessage(flagOut.String(), argv))
+	}
+	if err != nil {
 		return nil, err
+	}
+	// Arguments that aren't flags (a stray value, or anything after "--")
+	// would otherwise be ignored without a word, along with every flag after
+	// them.
+	if fs.NArg() > 0 {
+		// The value itself is not quoted: a stray argument is often a value
+		// that lost its flag, and that value may be a secret.
+		return nil, fmt.Errorf("unexpected argument (number %d on the command line) that is not a flag: every option must be written as --name value, and nothing may follow a bare \"--\"", len(argv)-fs.NArg()+1)
 	}
 
 	// Which flags were explicitly passed on the command line — used to keep the
@@ -342,11 +365,42 @@ func Parse(argv []string) (*Config, error) {
 		return nil, fmt.Errorf("--diagnostic-insecure-skip-verify cannot be combined with full mode: it would send the client secret over an unverified TLS connection. Use network mode for insecure transport debugging, or drop the flag for full mode")
 	}
 
+	// The same applies to the proxy password: Go reuses the (unverified) TLS
+	// settings for the connection to an https:// proxy, and only then sends
+	// Proxy-Authorization.
+	if cfg.DiagnosticInsecureSkipVerify {
+		for _, p := range []string{cfg.ProxyURL, os.Getenv("HTTPS_PROXY"), os.Getenv("https_proxy")} {
+			if u, perr := url.Parse(strings.TrimSpace(p)); perr == nil && strings.EqualFold(u.Scheme, "https") && u.User != nil {
+				return nil, errors.New("--diagnostic-insecure-skip-verify cannot be combined with an https:// proxy that has credentials: the proxy password would be sent over an unverified TLS connection. Drop the flag, or test with a proxy account that needs no password")
+			}
+		}
+	}
+
 	target, err := hostset.Resolve(hostset.Inputs{ExplicitHost: cfg.Host, Region: cfg.Region, ClusterID: cfg.ClusterID})
 	if err != nil {
 		return nil, err
 	}
 	cfg.Target = target
+
+	// Full mode POSTs the client secret to this URL, so there it must be https.
+	// Network mode only checks that the URL answers, so a leftover setting
+	// (from a self-managed or local setup, say) is reported, not fatal. A host
+	// other than Camunda's own gets a warning either way: the transport checks
+	// only cover the default host, so the reader has to know.
+	oauth, err := url.Parse(cfg.OAuthURL)
+	if err != nil || !strings.EqualFold(oauth.Scheme, "https") || oauth.Hostname() == "" {
+		if cfg.Mode == model.ModeFull {
+			return nil, errors.New("--oauth-url / CAMUNDA_OAUTH_URL must be an https:// URL in full mode, because the client secret is sent to it; the SaaS default is https://login.cloud.camunda.io/oauth/token")
+		}
+		cfg.Target.Warnings = append(cfg.Target.Warnings,
+			"--oauth-url / CAMUNDA_OAUTH_URL is not an https:// URL; the OAuth check below uses it as given. Full mode refuses it, since the client secret would be sent to it. The SaaS default is https://login.cloud.camunda.io/oauth/token")
+	} else if !strings.EqualFold(oauth.Hostname(), hostset.OAuthHost) {
+		cfg.Target.Warnings = append(cfg.Target.Warnings, fmt.Sprintf(
+			"--oauth-url / CAMUNDA_OAUTH_URL points at %s, not %s: the OAuth check uses that host, but the DNS/TCP/TLS checks still cover %s. Unset it unless a different token endpoint is intended",
+			oauth.Hostname(), hostset.OAuthHost, hostset.OAuthHost))
+	}
+
+	cfg.redactedArgs = redactArgs(fs, argv, cfg.UnmaskedHostnames)
 
 	return cfg, nil
 }

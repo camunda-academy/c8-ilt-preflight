@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"c8preflight/internal/model"
@@ -405,18 +406,33 @@ func runtimeVersion(bin, stack string) (string, bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
-	first := ""
-	for _, line := range strings.Split(string(out), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			first = redact.Truncate(line, 120)
-			break
-		}
-	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	// A wrapper script (a version manager's shim, say) can leave a child
+	// holding the output pipe after the timeout kills the wrapper; without a
+	// WaitDelay, reading that pipe would wait for the child instead.
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.CombinedOutput()
+	first := versionLine(string(out))
 	if err != nil {
 		return first, false
 	}
 	return first, true
+}
+
+// versionLine returns the first meaningful line of a runtime's version output.
+// The JVM announces JAVA_TOOL_OPTIONS / _JAVA_OPTIONS / JDK_JAVA_OPTIONS before
+// the version ("Picked up JAVA_TOOL_OPTIONS: -Dhttps.proxyPassword=...", or
+// "NOTE: Picked up ..."). That is not the version, and on corporate machines it
+// routinely carries proxy settings and passwords, so it is skipped.
+func versionLine(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "Picked up ") || strings.HasPrefix(line, "NOTE: Picked up ") {
+			continue
+		}
+		return redact.Truncate(line, 120)
+	}
+	return ""
 }
 
 // SelectStacks resolves the final stack list: explicit --stacks is the
@@ -500,6 +516,14 @@ type ProbeConfig struct {
 	// Off by default so the tool's default behavior mirrors the real,
 	// unmodified SDK exactly.
 	TSProxySupport bool
+
+	// Credentials and token endpoint as resolved from flags and environment,
+	// forwarded only in full mode, so --client-id/--client-secret reach the
+	// probes the same way the environment variables do.
+	ClientID     string
+	ClientSecret string
+	OAuthURL     string
+	Audience     string
 
 	// Runtimes pins which runtime installation each stack is checked with. Also
 	// forwarded to the probe (CAMUNDA_JAVA_HOME / _PYTHON_BIN / _NODE_BIN /
@@ -665,28 +689,23 @@ func probeEnv(pc ProbeConfig) []string {
 	if pc.TSProxySupport {
 		overrides["CAMUNDA_TS_PROXY_SUPPORT"] = "1"
 	}
-	// The real Java SDK does NOT read CAMUNDA_MTLS_CA_PATH -- it reads
-	// CAMUNDA_CA_CERTIFICATE_PATH (verified against camunda-client-java
-	// source). Without this second name, an operator using this tool's own
-	// unified --trust-ca flag would trip the java probe's own "wrong env var
-	// name" mismatch warning -- a self-inflicted false alarm caused by only
-	// forwarding one of the two names. Forward --trust-ca under BOTH names so
-	// every probe's own per-language convention is satisfied from one flag --
-	// EXCEPT when --java-truststore was explicitly given: forwarding
-	// CAMUNDA_CA_CERTIFICATE_PATH too would silently win over Java's
-	// -Djavax.net.ssl.trustStore (that code path always takes priority),
-	// with only a same-run WARN as the signal -- an operator combining
-	// --trust-ca with --java-truststore would otherwise get the truststore
-	// silently ignored. dropJavaCACertPath also strips any INHERITED
-	// CAMUNDA_CA_CERTIFICATE_PATH -- e.g. left over in the operator's shell
-	// from an earlier test -- since that causes the identical silent
-	// override with no --trust-ca in sight. This lets the two flags actually
-	// compose: --trust-ca reaches Go/Python/TS, --java-truststore reaches Java,
-	// neither steps on the other.
-	dropJavaCACertPath := pc.JavaTrustStorePath != ""
-	if !dropJavaCACertPath {
-		overrides["CAMUNDA_CA_CERTIFICATE_PATH"] = pc.CACertPath
-	}
+	// --trust-ca reaches Java as CAMUNDA_MTLS_CA_PATH only, like every other
+	// runtime: camunda-client-java reads that name since 8.10 (verified against
+	// its source). It is deliberately NOT also forwarded under the older Java
+	// name CAMUNDA_CA_CERTIFICATE_PATH -- a real 8.10 client refuses to start
+	// when both are set ("Invalid TLS configuration"), and the Java probes warn
+	// about exactly that.
+	//
+	// An INHERITED CAMUNDA_CA_CERTIFICATE_PATH -- e.g. left over in the
+	// operator's shell from an earlier test -- is stripped whenever --trust-ca
+	// or --java-truststore is given. With --trust-ca it would otherwise win
+	// over the flag in the Java probes (an explicit flag must win, as for every
+	// other knob here). With --java-truststore it would silently defeat the
+	// truststore: that variable always wins over -Djavax.net.ssl.trustStore in
+	// the Java client. (The Java probes likewise ignore CAMUNDA_MTLS_CA_PATH
+	// while a truststore is set, so --trust-ca reaches Go/Python/TS and
+	// --java-truststore reaches Java.)
+	dropJavaCACertPath := pc.JavaTrustStorePath != "" || pc.CACertPath != ""
 	// A proxy override targets BOTH HTTP_PROXY and HTTPS_PROXY.
 	if pc.ExplicitProxy != "" {
 		overrides["HTTPS_PROXY"] = pc.ExplicitProxy
@@ -721,6 +740,12 @@ func probeEnv(pc ProbeConfig) []string {
 		"CAMUNDA_CONSOLE_CLIENT_SECRET", "CAMUNDA_CONSOLE_CLIENT_ID",
 	}
 	stripCreds := strings.ToLower(pc.Mode) != "full"
+	if !stripCreds {
+		overrides["CAMUNDA_CLIENT_ID"] = pc.ClientID
+		overrides["CAMUNDA_CLIENT_SECRET"] = pc.ClientSecret
+		overrides["CAMUNDA_OAUTH_URL"] = pc.OAuthURL
+		overrides["CAMUNDA_TOKEN_AUDIENCE"] = pc.Audience
+	}
 
 	overriding := func(envLine string) bool {
 		up := strings.ToUpper(envLine)
@@ -804,6 +829,49 @@ const (
 // build can't balloon the result file.
 const stderrTruncateLimit = 4000
 
+// stderrBufferLimit bounds how much of a probe's stderr is kept in memory at
+// all: only the first stderrTruncateLimit characters are ever used, and a
+// runaway build could otherwise write for the whole probe timeout.
+const stderrBufferLimit = 64 * 1024
+
+// cappedBuffer keeps the first limit bytes written to it and discards the
+// rest, while still reporting every write as successful so the writer (the
+// child process's stderr pipe) is never blocked or failed.
+type cappedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := c.limit - c.buf.Len(); room > 0 {
+		if len(p) > room {
+			c.buf.Write(p[:room])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string { return c.buf.String() }
+
+// probeStderr prepares a probe's stderr for a result detail: the JVM's
+// "Picked up JAVA_TOOL_OPTIONS: ..." notices are dropped (they repeat the
+// options variables, which on corporate machines carry proxy and trust-store
+// passwords and describe nothing about the failure), then the text is
+// truncated.
+func probeStderr(s string) string {
+	lines := strings.Split(s, "\n")
+	kept := lines[:0]
+	for _, l := range lines {
+		if t := strings.TrimSpace(l); strings.HasPrefix(t, "Picked up ") || strings.HasPrefix(t, "NOTE: Picked up ") {
+			continue
+		}
+		kept = append(kept, l)
+	}
+	return redact.Truncate(strings.Join(kept, "\n"), stderrTruncateLimit)
+}
+
 // invokeProbes runs one probe's standalone entrypoint and streams its stdout
 // JSON fragments per the cross-runtime probe contract, calling onFragment (if
 // non-nil) the moment each line is read -- not after the process exits. A
@@ -828,9 +896,14 @@ func invokeProbes(ctx context.Context, stack, entry string, pc ProbeConfig, onFr
 	// Forward the fully-resolved run config so Layer 1 and Layer 2 exercise the
 	// identical target, network path, mode, and trust material.
 	cmd.Env = probeEnv(pc)
-	var stderr bytes.Buffer
+	stderr := cappedBuffer{limit: stderrBufferLimit}
 	cmd.Stderr = &stderr
-	configureSysProcAttr(cmd)
+	if err := configureSysProcAttr(cmd); err != nil {
+		return []model.ProbeFragment{{
+			Runtime: stack, Verdict: model.VerdictProbeError, ErrorClass: model.ErrConfigError,
+			Detail: fmt.Sprintf("could not start probe: %v", err),
+		}}
+	}
 
 	// Deadline-triggered kill must reach the whole process tree, not just this
 	// one tracked process -- see procgroup_windows.go/procgroup_other.go for
@@ -840,10 +913,16 @@ func invokeProbes(ctx context.Context, stack, entry string, pc ProbeConfig, onFr
 	// Start() (rather than setting cmd.Cancel only post-Start) means there is
 	// no window where an early deadline would fall back to the default
 	// single-process Kill().
+	// treeKill is set on this goroutine after Start() but read by os/exec's
+	// context watcher, so access is guarded.
+	var killMu sync.Mutex
 	var treeKill func() error
 	cmd.Cancel = func() error {
-		if treeKill != nil {
-			return treeKill()
+		killMu.Lock()
+		kill := treeKill
+		killMu.Unlock()
+		if kill != nil {
+			return kill()
 		}
 		return cmd.Process.Kill()
 	}
@@ -867,7 +946,9 @@ func invokeProbes(ctx context.Context, stack, entry string, pc ProbeConfig, onFr
 		}}
 	}
 	kill, cleanupTree := newProcessTreeKiller(cmd)
+	killMu.Lock()
 	treeKill = kill
+	killMu.Unlock()
 	defer cleanupTree()
 
 	var frags []model.ProbeFragment
@@ -903,7 +984,7 @@ func invokeProbes(ctx context.Context, stack, entry string, pc ProbeConfig, onFr
 				Verdict:    model.VerdictProbeError,
 				ErrorClass: model.ErrProbeCrashed,
 				Detail: fmt.Sprintf("probe exited with error (%v) but reported no failing check — at least one of its checks died before producing a result, "+
-					"so this stack was only partially verified (stderr: %s)", runErr, redact.Truncate(stderr.String(), stderrTruncateLimit)),
+					"so this stack was only partially verified (stderr: %s)", runErr, probeStderr(stderr.String())),
 			}
 			frags = append(frags, partial)
 			if onFragment != nil {
@@ -917,7 +998,7 @@ func invokeProbes(ctx context.Context, stack, entry string, pc ProbeConfig, onFr
 	// from the exit code, since the probe's stdout isn't parseable.
 	detail := "probe produced no parseable JSON fragment on stdout"
 	if runErr != nil {
-		detail = fmt.Sprintf("probe exited with error: %v (stderr: %s)", runErr, redact.Truncate(stderr.String(), stderrTruncateLimit))
+		detail = fmt.Sprintf("probe exited with error: %v (stderr: %s)", runErr, probeStderr(stderr.String()))
 	}
 	fallback := model.ProbeFragment{
 		Runtime:             stack,

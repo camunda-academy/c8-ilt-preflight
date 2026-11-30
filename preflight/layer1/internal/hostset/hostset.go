@@ -74,12 +74,23 @@ func Resolve(in Inputs) (Target, error) {
 		t.ClusterID = in.ClusterID
 	}
 
+	// The region becomes part of every hostname this tool connects to (and of
+	// the raw CONNECT request), so it must be a plain slug: anything else could
+	// point the requests, and in full mode the bearer token, somewhere else.
+	t.Region = strings.ToLower(t.Region)
+	if !regionRe.MatchString(t.Region) {
+		return Target{}, fmt.Errorf("invalid region %q: expected a region slug such as %s", t.Region, DefaultRegion)
+	}
+
 	t.APIHost = fmt.Sprintf("%s.api.camunda.io", t.Region)
 	t.ZeebeHost = fmt.Sprintf("%s.zeebe.camunda.io", t.Region)
 	t.GRPCHost = fmt.Sprintf("%s.%s.zeebe.camunda.io", t.ClusterID, t.Region)
 
 	return t, nil
 }
+
+// regionRe matches a region slug such as bru-2.
+var regionRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 // RESTBase returns the full REST base URL for a given cluster host family.
 func (t Target) RESTBase(host string) string {

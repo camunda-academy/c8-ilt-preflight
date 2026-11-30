@@ -11,10 +11,8 @@
 //   CAMUNDA_REGION         region slug, default bru-2
 //   CAMUNDA_MTLS_CA_PATH   extra CA PEM -- the SAME env var name the real
 //       Camunda.Orchestration.Sdk itself reads (verified in its own README +
-//       ConfigurationHydrator.cs source). Unlike Java (whose real client
-//       reads a DIFFERENT name, CAMUNDA_CA_CERTIFICATE_PATH, and needed its
-//       own cross-name mismatch WARN), there is no name trap here -- same as
-//       TypeScript.
+//       ConfigurationHydrator.cs source) -- as do the Python and TypeScript
+//       SDKs and, since camunda-client-java 8.10, the Java client too.
 //   HTTPS_PROXY / HTTP_PROXY (or lowercase)   explicit proxy, CONNECT-tunneled
 //
 // Emits one JSON fragment per line on stdout, per target, per the
@@ -23,7 +21,7 @@
 //
 // ---------------------------------------------------------------------------
 // CRITICAL, verified against the real SDK's own source (Camunda.Orchestration.
-// Sdk 9.2.0, src/Camunda.Orchestration.Sdk/Runtime/TlsHelper.cs) - what
+// Sdk 10.2.0, src/Camunda.Orchestration.Sdk/Runtime/TlsHelper.cs) - what
 // happens once a custom CA is ALSO configured, which ".NET trusts the OS
 // store" by itself does not answer:
 //

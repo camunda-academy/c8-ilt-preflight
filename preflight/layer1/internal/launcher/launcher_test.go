@@ -37,6 +37,7 @@ func TestProbeEnv_ExplicitFlagsOverrideInherited(t *testing.T) {
 	t.Setenv("http_proxy", "http://inherited:9999")
 	t.Setenv("CAMUNDA_MTLS_CA_PATH", "/inherited/ca.pem")
 	t.Setenv("CAMUNDA_REST_ADDRESS", "https://inherited.api.camunda.io/xxx")
+	t.Setenv("CAMUNDA_CA_CERTIFICATE_PATH", "/inherited/java-ca.pem")
 
 	env := probeEnv(ProbeConfig{
 		Mode:          "network",
@@ -44,6 +45,12 @@ func TestProbeEnv_ExplicitFlagsOverrideInherited(t *testing.T) {
 		ExplicitProxy: "http://localhost:8080",
 		CACertPath:    "/tmp/mitm.pem",
 	})
+	// --trust-ca is NOT forwarded under the older Java name (a real 8.10 Java
+	// client refuses to start with both set), and an inherited copy must not
+	// win over the flag in the Java probes.
+	if got := count(env, "CAMUNDA_CA_CERTIFICATE_PATH"); len(got) != 0 {
+		t.Errorf("CAMUNDA_CA_CERTIFICATE_PATH = %v, want none", got)
+	}
 
 	if got := count(env, "CAMUNDA_PREFLIGHT_MODE"); len(got) != 1 || got[0] != "CAMUNDA_PREFLIGHT_MODE=network" {
 		t.Errorf("mode = %v, want [CAMUNDA_PREFLIGHT_MODE=network]", got)
@@ -51,13 +58,10 @@ func TestProbeEnv_ExplicitFlagsOverrideInherited(t *testing.T) {
 	for name, want := range map[string]string{
 		"HTTPS_PROXY": "HTTPS_PROXY=http://localhost:8080",
 		"HTTP_PROXY":  "HTTP_PROXY=http://localhost:8080",
-		// --trust-ca must reach the Java probe too: it reads CAMUNDA_CA_CERTIFICATE_PATH,
-		// not CAMUNDA_MTLS_CA_PATH -- forwarding only one name makes the Java
-		// probe warn about its own wrong-var-name mismatch check even though
-		// the operator used our single --trust-ca flag.
-		"CAMUNDA_MTLS_CA_PATH":        "CAMUNDA_MTLS_CA_PATH=/tmp/mitm.pem",
-		"CAMUNDA_CA_CERTIFICATE_PATH": "CAMUNDA_CA_CERTIFICATE_PATH=/tmp/mitm.pem",
-		"CAMUNDA_REST_ADDRESS":        "CAMUNDA_REST_ADDRESS=https://bru-2.api.camunda.io/CID",
+		// --trust-ca reaches every runtime, Java included, as
+		// CAMUNDA_MTLS_CA_PATH (Java reads it since 8.10).
+		"CAMUNDA_MTLS_CA_PATH": "CAMUNDA_MTLS_CA_PATH=/tmp/mitm.pem",
+		"CAMUNDA_REST_ADDRESS": "CAMUNDA_REST_ADDRESS=https://bru-2.api.camunda.io/CID",
 	} {
 		got := count(env, name)
 		if len(got) != 1 || got[0] != want {
@@ -152,15 +156,12 @@ func TestProbeEnv_JavaTrustStoreForwarded(t *testing.T) {
 }
 
 // TestProbeEnv_JavaTrustStoreWinsOverCACertPath guards against a real conflict:
-// --trust-ca is forwarded to Java too (as CAMUNDA_CA_CERTIFICATE_PATH), which
-// always wins over -Djavax.net.ssl.trustStore in Java's own code, silently
-// defeating --java-truststore even though the operator explicitly asked for
-// both (--trust-ca for Go/Python/TS, --java-truststore for Java). When
-// JavaTrustStorePath is set, CAMUNDA_CA_CERTIFICATE_PATH must be absent
-// entirely -- both the forwarded --trust-ca value AND any copy inherited from
-// the operator's shell (e.g. a stray env var left over from an earlier run,
-// with no --trust-ca flag in sight) -- while CAMUNDA_MTLS_CA_PATH
-// (Go/Python/TS's name) still carries --trust-ca normally.
+// CAMUNDA_CA_CERTIFICATE_PATH always wins over -Djavax.net.ssl.trustStore in
+// Java's own code, so a copy inherited from the operator's shell (e.g. a stray
+// env var left over from an earlier run) would silently defeat
+// --java-truststore. When JavaTrustStorePath is set it must be absent, while
+// CAMUNDA_MTLS_CA_PATH still carries --trust-ca for Go/Python/TS (the Java
+// probes ignore that name while a truststore is set).
 func TestProbeEnv_JavaTrustStoreWinsOverCACertPath(t *testing.T) {
 	t.Setenv("CAMUNDA_CA_CERTIFICATE_PATH", "/inherited/stray-ca.pem")
 
@@ -871,5 +872,42 @@ func TestProbeEnv_SDKInstallIsExplicitBothWays(t *testing.T) {
 	env = probeEnv(ProbeConfig{Mode: "network", NoSDKInstall: true})
 	if got := count(env, "CAMUNDA_SDK_AUTO_INSTALL"); len(got) != 1 || got[0] != "CAMUNDA_SDK_AUTO_INSTALL=0" {
 		t.Errorf("--no-sdk-install = %v, want exactly [CAMUNDA_SDK_AUTO_INSTALL=0]", got)
+	}
+}
+
+func TestVersionLineSkipsPickedUpOptions(t *testing.T) {
+	out := "Picked up JAVA_TOOL_OPTIONS: -Dhttps.proxyHost=proxy.corp.example -Dhttps.proxyPassword=hunter2\n" +
+		"NOTE: Picked up JDK_JAVA_OPTIONS: -Dfoo=bar\n" +
+		"openjdk version \"21.0.4\" 2024-07-16\n"
+	if got := versionLine(out); got != `openjdk version "21.0.4" 2024-07-16` {
+		t.Errorf("versionLine = %q", got)
+	}
+	if got := versionLine("\n  v24.11.1\n"); got != "v24.11.1" {
+		t.Errorf("versionLine = %q", got)
+	}
+}
+
+func TestProbeEnvForwardsFlagCredentialsInFullModeOnly(t *testing.T) {
+	t.Setenv("CAMUNDA_CLIENT_ID", "")
+	t.Setenv("CAMUNDA_CLIENT_SECRET", "")
+	pc := ProbeConfig{Mode: "full", ClientID: "flag-client-id", ClientSecret: "flag-secret-value",
+		OAuthURL: "https://login.cloud.camunda.io/oauth/token", Audience: "zeebe.camunda.io"}
+	env := strings.Join(probeEnv(pc), "\n")
+	for _, want := range []string{"CAMUNDA_CLIENT_ID=flag-client-id", "CAMUNDA_CLIENT_SECRET=flag-secret-value",
+		"CAMUNDA_OAUTH_URL=https://login.cloud.camunda.io/oauth/token", "CAMUNDA_TOKEN_AUDIENCE=zeebe.camunda.io"} {
+		if !strings.Contains(env, want) {
+			t.Errorf("full mode: %s missing", want)
+		}
+	}
+	pc.Mode = "network"
+	if env := strings.Join(probeEnv(pc), "\n"); strings.Contains(env, "flag-secret-value") || strings.Contains(env, "flag-client-id") {
+		t.Error("network mode must not forward credentials")
+	}
+}
+
+func TestProbeStderrDropsJVMOptionNotices(t *testing.T) {
+	in := "Picked up JAVA_TOOL_OPTIONS: -Djavax.net.ssl.trustStorePassword=hunter2xyz\nerror: compile failed\n"
+	if got := probeStderr(in); strings.Contains(got, "hunter2") || !strings.Contains(got, "compile failed") {
+		t.Errorf("probeStderr = %q", got)
 	}
 }

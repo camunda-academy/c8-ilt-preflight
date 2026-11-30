@@ -31,8 +31,17 @@ public static class Shared
     // Matches inline URL credentials (scheme://user:pass@host) so they can be
     // masked out of any text before it's emitted, mirrored from
     // _shared.py's scrub_url_creds / _shared.js's scrubUrlCreds /
-    // Shared.java's scrubUrlCreds.
-    private static readonly Regex UrlCredsRe = new(@"(\w+://)[^/@\s:]+:[^/@\s]+@", RegexOptions.Compiled);
+    // Shared.java's scrubUrlCreds. The userinfo ends at the last '@' before the
+    // first '/', so an unencoded '@' inside a password is covered, while an '@'
+    // in a path (https://nexus:8443/repository/npm/@scope/...) is not mistaken
+    // for one.
+    private static readonly Regex UrlCredsRe = new(@"(\w+://)[^\s""'<>/@]*(?:@[^\s""'<>/@]*)*@", RegexOptions.Compiled);
+
+    // Query parameters that commonly carry a credential (?apikey=..., &access_token=...):
+    // a name ending in one of the keywords, or with the keyword as a separated part.
+    private static readonly Regex UrlSecretParamRe = new(
+        @"([?&][A-Za-z0-9_.-]*(?:token|key|secret|password|passwd|pwd|auth|signature|sig)(?:[_.-][A-Za-z0-9_.-]*)?=)[^&#\s""'<>]+",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex UuidRe = new(
         @"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -64,7 +73,7 @@ public static class Shared
     public static string ScrubUrlCreds(string? text)
     {
         if (string.IsNullOrEmpty(text)) return text ?? "";
-        return UrlCredsRe.Replace(text, "$1****:****@");
+        return UrlSecretParamRe.Replace(UrlCredsRe.Replace(text, "$1****:****@"), "$1****");
     }
 
     // Field order/names here (via PascalCase -> camelCase policy) produce
@@ -139,14 +148,18 @@ public static class Shared
         try
         {
             var u = new Uri(proxyUrl);
+            // Without a host ("user:pass@proxy:8080" parses as scheme "user")
+            // the parse can't tell credentials from the address, so nothing of
+            // the value is repeated.
+            if (string.IsNullOrEmpty(u.Host)) return "(proxy configured)";
             var userInfo = u.UserInfo;
-            if (string.IsNullOrEmpty(userInfo)) return proxyUrl;
+            if (string.IsNullOrEmpty(userInfo)) return ScrubUrlCreds(proxyUrl);
             var builder = new UriBuilder(u) { UserName = "****", Password = "****" };
             return builder.Uri.ToString();
         }
         catch
         {
-            return proxyUrl;
+            return "(proxy configured)";
         }
     }
 
@@ -308,14 +321,14 @@ public static class Shared
     // ---- trust context (tier-1 native probe) ----
     //
     // Deliberately mirrors the REAL SDK's own TlsHelper.BuildHandler logic
-    // (verified against Camunda.Orchestration.Sdk 9.2.0 source,
+    // (verified against Camunda.Orchestration.Sdk 10.2.0 source,
     // src/Camunda.Orchestration.Sdk/Runtime/TlsHelper.cs), not just its
     // *semantics* -- see ValidateWithCustomCa below. This is the "false-green
     // principle": tier 1 must exercise the SAME trust decision the SDK
     // exercises for the SAME env var, or it's worthless as a proxy for "does
     // the SDK trust this."
     //
-    // Verified against Camunda.Orchestration.Sdk 9.2.0 source
+    // Verified against Camunda.Orchestration.Sdk 10.2.0 source
     // (src/Camunda.Orchestration.Sdk/Runtime/TlsHelper.cs) - what happens once
     // a custom CA is ALSO configured, which ".NET trusts the OS store" by
     // itself does not answer:

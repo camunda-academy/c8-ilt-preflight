@@ -124,7 +124,9 @@ At the end you'll see either:
 2. The tool also writes a result file
    (`c8-preflight-result-<timestamp>.json`) next to it. **Send this file to
    your training contact** if you can't resolve the issue yourself — it has
-   everything they need to help.
+   everything they need to help, including the command you ran. Passwords,
+   secrets and the user name in home-folder paths are replaced by
+   placeholders before the file is written.
 3. If you're on a corporate network with a proxy or a security appliance
    that inspects HTTPS traffic, your training contact can give you one or two extra
    flags to work around it — share the result file first so they know

@@ -99,7 +99,9 @@ fi
 # rather than guessed at: gating on a version that could not be read would block
 # a JDK that is very likely fine.
 MIN_JDK=10
-jdk_ver="$("$JAVAC" -version 2>&1 | head -n 1)" || jdk_ver=""
+# Only the "javac <version>" line: the JVM may print "Picked up
+# JAVA_TOOL_OPTIONS: ..." before it.
+jdk_ver="$("$JAVAC" -version 2>&1 | grep '^javac ' | head -n 1)" || jdk_ver=""
 jdk_ver="$(printf '%s' "$jdk_ver" | sed -n 's/^javac \([0-9][0-9._]*\).*/\1/p')"
 case "$jdk_ver" in
   1.*) jdk_major="$(printf '%s' "$jdk_ver" | cut -d. -f2)" ;;
@@ -119,7 +121,7 @@ mkdir -p "$OUT"
 rc=0
 
 # --- Tier 1: native trust probe (mandatory, no dependency) ---
-if "$JAVAC" -encoding UTF-8 -d "$OUT" "$DIR/Probe.java" "$DIR/Shared.java" 2>&1; then
+if "$JAVAC" -encoding UTF-8 -d "$OUT" "$DIR/Probe.java" "$DIR/Shared.java" 1>&2; then
   # -Dstdout.encoding=UTF-8 / -Dstderr.encoding=UTF-8: without these, Windows'
   # default platform charset mangles non-ASCII bytes (an em-dash in a
   # remediation message became a replacement character).
@@ -137,7 +139,7 @@ fi
 # syntax. Compiled on its own, after tier 1, so a DepCheck compile issue can
 # never take down the MANDATORY trust probe. ---
 depcheck_ok=0
-if "$JAVAC" -encoding UTF-8 -d "$OUT" "$DIR/DepCheck.java" "$DIR/Shared.java" 2>&1; then
+if "$JAVAC" -encoding UTF-8 -d "$OUT" "$DIR/DepCheck.java" "$DIR/Shared.java" 1>&2; then
   depcheck_ok=1
 else
   echo "javac compile of DepCheck.java failed" >&2
@@ -159,7 +161,8 @@ fi
 # no separator/mixed-path handling -- one clean directory path. ---
 SDK_DIR="$DIR/sdk"
 SDK_LIB="$SDK_DIR/lib"
-SDK_SPEC="io.camunda:camunda-client-java:8.9.15"
+SDK_VERSION="8.10.12"
+SDK_SPEC="io.camunda:camunda-client-java:$SDK_VERSION"
 
 # Fetching the pinned SDK is the DEFAULT, and opting out is explicit. A tier
 # that silently SKIPs answers nothing about whether the real client reaches the
@@ -177,6 +180,7 @@ for a in "$@"; do
 done
 
 libHasJars() { ls "$SDK_LIB"/*.jar >/dev/null 2>&1; }
+libHasPinnedSdk() { [ -f "$SDK_LIB/camunda-client-java-$SDK_VERSION.jar" ]; }
 
 # mvn_failed distinguishes "Maven ran but resolution FAILED" (a real finding --
 # almost always a broken/misconfigured corporate mirror or a proxy blocking
@@ -194,8 +198,22 @@ libHasJars() { ls "$SDK_LIB"/*.jar >/dev/null 2>&1; }
 # proxy -- Maven reads neither --proxy nor HTTPS_PROXY. It also hands Maven the
 # --trust-ca / --java-truststore trust store. The plain mvn call is the
 # fallback for a DepCheck that did not compile.
+#
+# A lib/ holding jars but not the pinned SDK version comes from an earlier
+# release of this tool that ran in the same folder, or was filled by hand. It
+# is refetched when a fetch is possible. The old jars are moved aside first --
+# copy-dependencies would otherwise add the new jars next to them, and the
+# classpath wildcard would load both -- and put back if the fetch fails, so a
+# broken mirror never costs a working jar set. Without Maven, or with the
+# fetch turned off, whatever jars are there are used, as before. SdkProbe gets
+# the pinned version (CAMUNDA_JAVA_SDK_PIN) and says when it ran with another.
+SDK_PREV="$SDK_DIR/lib.prev"
 mvn_failed=0
-if ! libHasJars && [ "$auto_install" = "1" ] && command -v mvn >/dev/null 2>&1; then
+if ! libHasPinnedSdk && [ "$auto_install" = "1" ] && command -v mvn >/dev/null 2>&1; then
+  rm -rf "$SDK_PREV"
+  if libHasJars; then
+    mkdir -p "$SDK_PREV" && mv "$SDK_LIB"/*.jar "$SDK_PREV"/
+  fi
   mkdir -p "$SDK_LIB"
   cat > "$SDK_DIR/pom.xml" <<POMEOF
 <project xmlns="http://maven.apache.org/POM/4.0.0">
@@ -203,7 +221,7 @@ if ! libHasJars && [ "$auto_install" = "1" ] && command -v mvn >/dev/null 2>&1; 
   <groupId>local</groupId><artifactId>probe</artifactId><version>1.0</version>
   <dependencies>
     <dependency>
-      <groupId>io.camunda</groupId><artifactId>camunda-client-java</artifactId><version>8.9.15</version>
+      <groupId>io.camunda</groupId><artifactId>camunda-client-java</artifactId><version>$SDK_VERSION</version>
     </dependency>
   </dependencies>
 </project>
@@ -216,9 +234,31 @@ POMEOF
       2) mvn_failed=2 ;;
       *) mvn_failed=1 ;;
     esac
-  elif ! ( cd "$SDK_DIR" && mvn -q -B dependency:copy-dependencies -DoutputDirectory=lib ) >&2; then
+  # Maven runs code from what it downloads (plugins); only the probes need the
+  # cluster credentials, so this fallback fetch runs without them.
+  elif ! ( unset CAMUNDA_CLIENT_SECRET CAMUNDA_CLIENT_AUTH_CLIENTSECRET ZEEBE_CLIENT_SECRET CAMUNDA_BASIC_AUTH_PASSWORD CAMUNDA_CLIENT_AUTH_PASSWORD CAMUNDA_CONSOLE_CLIENT_SECRET CAMUNDA_JAVA_TRUSTSTORE_PASSWORD
+           cd "$SDK_DIR" && mvn -q -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory=lib ) >&2; then
     mvn_failed=1
   fi
+  if libHasPinnedSdk; then
+    rm -rf "$SDK_PREV"
+  elif [ -d "$SDK_PREV" ]; then
+    rm -f "$SDK_LIB"/*.jar
+    mv "$SDK_PREV"/*.jar "$SDK_LIB"/ 2>/dev/null
+    rm -rf "$SDK_PREV"
+    echo "[java sdk-probe] fetching $SDK_SPEC failed; using the jars that were already in sdk/lib" >&2
+  fi
+fi
+
+# Maven ran and FAILED to resolve -- accurate remediation points at the
+# mirror/network, NOT "install Maven". WARN, not FAIL: this optional SDK tier
+# can't tell mirror-down from 401 from artifact-missing from Central-blocked
+# (the dedicated Maven dependency-resolution check does, via Central-vs-mirror
+# isolation) -- so it flags the finding and defers the authoritative verdict,
+# rather than asserting a cause it didn't isolate. Reported even when older
+# jars were put back and the check below still runs with them.
+if [ "$mvn_failed" = "1" ]; then
+  echo '{"runtime":"java","trustStoreExercised":"","target":"maven-dependency-resolution","verdict":"WARN","errorClass":"MAVEN_RESOLVE_FAIL","detail":"Maven is installed and ran but could NOT resolve io.camunda:camunda-client-java:8.10.12 -- this is NOT a missing-Maven problem. Likely a corporate Maven mirror such as Nexus or Artifactory that cannot serve the Camunda artifacts -- missing, stale, or 401 -- or a proxy blocking Maven Central. This blocks building the training exercises regardless of cluster connectivity. See the mvn output on stderr above; run the dedicated Maven dependency-resolution check to isolate Central vs mirror."}'
 fi
 
 if libHasJars; then
@@ -235,22 +275,14 @@ if libHasJars; then
     OUT_CP="$OUT"
     LIB_CP="$SDK_LIB/*"
   fi
-  if "$JAVAC" -encoding UTF-8 -cp "$LIB_CP" -d "$OUT" "$DIR/SdkProbe.java" "$DIR/Shared.java" 2>&1; then
-    "$JAVA" -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp "$OUT_CP$SEP$LIB_CP" SdkProbe "$@" || rc=1
+  if "$JAVAC" -encoding UTF-8 -cp "$LIB_CP" -d "$OUT" "$DIR/SdkProbe.java" "$DIR/Shared.java" 1>&2; then
+    CAMUNDA_JAVA_SDK_PIN="$SDK_VERSION" "$JAVA" -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp "$OUT_CP$SEP$LIB_CP" SdkProbe "$@" || rc=1
   else
     echo "javac compile of SdkProbe.java failed against resolved classpath" >&2
     rc=1
   fi
-elif [ "$mvn_failed" = "2" ]; then
-  : # already reported by DepCheck --fetch-sdk -- see mvn_failed above
-elif [ "$mvn_failed" = "1" ]; then
-  # Maven WAS run and FAILED to resolve -- accurate remediation points at the
-  # mirror/network, NOT "install Maven". WARN, not FAIL: this optional SDK tier
-  # can't tell mirror-down from 401 from artifact-missing from Central-blocked
-  # (the dedicated Maven dependency-resolution check does, via Central-vs-mirror
-  # isolation) -- so it flags the finding and defers the authoritative
-  # verdict, rather than asserting a cause it didn't isolate.
-  echo '{"runtime":"java","trustStoreExercised":"","target":"maven-dependency-resolution","verdict":"WARN","errorClass":"MAVEN_RESOLVE_FAIL","detail":"Maven is installed and ran but could NOT resolve io.camunda:camunda-client-java:8.9.15 -- this is NOT a missing-Maven problem. Likely a corporate Maven mirror such as Nexus or Artifactory that cannot serve the Camunda artifacts -- missing, stale, or 401 -- or a proxy blocking Maven Central. This blocks building the training exercises regardless of cluster connectivity. See the mvn output on stderr above; run the dedicated Maven dependency-resolution check to isolate Central vs mirror."}'
+elif [ "$mvn_failed" != "0" ]; then
+  : # already reported -- by DepCheck --fetch-sdk (2) or the WARN above (1)
 else
   # Static, safe JSON (no untrusted content) -- SKIP, not FAIL: Maven was not
   # run (absent, or auto-install not opted in), so there is nothing to report

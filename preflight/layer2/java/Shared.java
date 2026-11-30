@@ -26,7 +26,6 @@ import java.util.Map;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -52,7 +51,42 @@ final class Shared {
 
   static final String RUNTIME = "java";
 
-  private static final Pattern URL_CREDS = Pattern.compile("(\\w+://)[^/@\\s:]+:[^/@\\s]+@");
+  /** Secrets only the probes themselves need. Maven runs code from what it
+   * downloads (plugins), so it is started without these. */
+  static final String[] SECRET_ENV_NAMES = {
+      "CAMUNDA_CLIENT_SECRET",
+      "CAMUNDA_CLIENT_AUTH_CLIENTSECRET",
+      "ZEEBE_CLIENT_SECRET",
+      "CAMUNDA_BASIC_AUTH_PASSWORD",
+      "CAMUNDA_CLIENT_AUTH_PASSWORD",
+      "CAMUNDA_CONSOLE_CLIENT_SECRET",
+      "CAMUNDA_JAVA_TRUSTSTORE_PASSWORD"
+  };
+
+  /** Removes SECRET_ENV_NAMES from a child process environment, in any case:
+   * Windows treats environment names case-insensitively, but the map
+   * ProcessBuilder returns does not. */
+  static void removeSecrets(Map<String, String> env) {
+    env.keySet().removeIf(key -> {
+      for (String name : SECRET_ENV_NAMES) {
+        if (name.equalsIgnoreCase(key)) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+
+  // The userinfo ends at the last '@' before the first '/', so an unencoded '@'
+  // inside a password is covered, while an '@' in a path
+  // (https://nexus:8443/repository/npm/@scope/...) is not mistaken for one.
+  private static final Pattern URL_CREDS =
+      Pattern.compile("(\\w+://)[^\\s\"'<>/@]*(?:@[^\\s\"'<>/@]*)*@");
+
+  // Query parameters that commonly carry a credential (?apikey=..., &access_token=...):
+  // a name ending in one of the keywords, or with the keyword as a separated part.
+  private static final Pattern URL_SECRET_PARAM = Pattern.compile(
+      "(?i)([?&][A-Za-z0-9_.-]*(?:token|key|secret|password|passwd|pwd|auth|signature|sig)(?:[_.-][A-Za-z0-9_.-]*)?=)[^&#\\s\"'<>]+");
 
   // ---- fragment / JSON (no JSON library required -- hand-built + escaped,
   // matching the "no JSON library required" contract every native probe in
@@ -169,14 +203,15 @@ final class Shared {
     return null;
   }
 
-  /** Mask user:pass@ credentials in any URL embedded in text -- applied to every
-   * fragment detail before emission (mirrors _shared.py's scrub_url_creds). */
+  /** Mask user:pass@ credentials and credential-like query parameters in any URL
+   * embedded in text -- applied to every fragment detail before emission
+   * (mirrors _shared.py's scrub_url_creds). */
   static String scrubUrlCreds(String text) {
     if (text == null || text.isEmpty()) {
       return text;
     }
-    Matcher m = URL_CREDS.matcher(text);
-    return m.replaceAll("$1****:****@");
+    String out = URL_CREDS.matcher(text).replaceAll("$1****:****@");
+    return URL_SECRET_PARAM.matcher(out).replaceAll("$1****");
   }
 
   // ---- host resolution ----
@@ -468,6 +503,77 @@ final class Shared {
             + "ignored. Use one or the other, not both.");
   }
 
+  /** The PEM CA file the real Java client trusts INSTEAD of the JVM's default
+   * store, and the env var it came from: {path, varName}, both empty when none.
+   *
+   * Since camunda-client-java 8.10 the client reads two variables for this:
+   * CAMUNDA_CA_CERTIFICATE_PATH (the older name) and CAMUNDA_MTLS_CA_PATH (the
+   * name the other SDKs use). Both REPLACE the trust store with the PEM's
+   * certificates (TlsContexts.loadTrustMaterial). CAMUNDA_CA_CERTIFICATE_PATH
+   * wins here when both are set -- a combination the real client refuses
+   * outright, which javaCaVarsWarning reports.
+   *
+   * CAMUNDA_MTLS_CA_PATH is NOT used while CAMUNDA_JAVA_TRUSTSTORE is set. The
+   * launcher keeps sending it to every runtime when --trust-ca and
+   * --java-truststore are combined -- --trust-ca for Go/Python/TypeScript,
+   * --java-truststore for Java -- and picking it up here would quietly replace
+   * the truststore the operator chose for Java. */
+  static String[] javaCaPath() {
+    String path = envOrEmpty("CAMUNDA_CA_CERTIFICATE_PATH");
+    if (!path.isEmpty()) {
+      return new String[] {path, "CAMUNDA_CA_CERTIFICATE_PATH"};
+    }
+    path = envOrEmpty("CAMUNDA_MTLS_CA_PATH");
+    if (!path.isEmpty() && envOrEmpty("CAMUNDA_JAVA_TRUSTSTORE").isEmpty()) {
+      return new String[] {path, "CAMUNDA_MTLS_CA_PATH"};
+    }
+    return new String[] {"", ""};
+  }
+
+  /** WARN fragment for CA-variable combinations a real 8.10 Java client
+   * handles differently from this check (see javaCaPath), or null:
+   *
+   * <ul>
+   *   <li>CAMUNDA_CA_CERTIFICATE_PATH and CAMUNDA_MTLS_CA_PATH both set: the
+   *       client refuses to start ("Invalid TLS configuration",
+   *       MtlsMaterial.validate). The probes build their client with
+   *       environment overrides off, so they would pass anyway.
+   *   <li>CAMUNDA_MTLS_CA_PATH set while CAMUNDA_JAVA_TRUSTSTORE is in use:
+   *       the client trusts only the PEM and never consults
+   *       -Djavax.net.ssl.trustStore, while this check used the truststore.
+   * </ul>
+   * The Go launcher never forwards both names, so neither fires from
+   * --trust-ca alone. */
+  static String javaCaVarsWarning(String configTarget) {
+    String legacy = envOrEmpty("CAMUNDA_CA_CERTIFICATE_PATH");
+    String mtls = envOrEmpty("CAMUNDA_MTLS_CA_PATH");
+    if (mtls.isEmpty()) {
+      return null;
+    }
+    if (!legacy.isEmpty()) {
+      return fragment(
+          configTarget,
+          "WARN",
+          "CONFIG_ERROR",
+          "Both CAMUNDA_CA_CERTIFICATE_PATH and CAMUNDA_MTLS_CA_PATH are set. A Camunda 8.10 Java client "
+              + "refuses to start with both (\"Invalid TLS configuration\"), so set only "
+              + "CAMUNDA_MTLS_CA_PATH for your application. This check used CAMUNDA_CA_CERTIFICATE_PATH ("
+              + legacy
+              + ").");
+    }
+    if (!envOrEmpty("CAMUNDA_JAVA_TRUSTSTORE").isEmpty()) {
+      return fragment(
+          configTarget,
+          "WARN",
+          "CONFIG_ERROR",
+          "CAMUNDA_MTLS_CA_PATH is set as well as --java-truststore. This check used the truststore for Java, "
+              + "but a Camunda 8.10 Java client that finds CAMUNDA_MTLS_CA_PATH in its environment trusts only "
+              + "that certificate file and ignores the truststore -- so do not set CAMUNDA_MTLS_CA_PATH for a "
+              + "Java application that relies on the truststore.");
+    }
+    return null;
+  }
+
   // ---- Maven: proxy settings and trust store ----
   //
   // Maven reads neither HTTPS_PROXY/HTTP_PROXY nor this tool's --trust-ca. Its
@@ -707,12 +813,38 @@ final class Shared {
     return mavenProxiesXml(parseProxyUrl(getProxyUrl()), mavenNonProxyHosts(noProxy));
   }
 
-  /** A settings.xml with no mirrors and no profiles -- plain Maven Central --
-   * plus the given &lt;proxies&gt; block (may be ""). */
+  /** A settings.xml with no mirrors -- plain Maven Central -- plus the given
+   * &lt;proxies&gt; block (may be ""), with strict checksums: the jars it
+   * fetches are executed. */
   static String centralSettingsXml(String proxiesXml) {
     return "<settings xmlns=\"http://maven.apache.org/SETTINGS/1.0.0\">"
         + (proxiesXml == null ? "" : proxiesXml)
-        + "<mirrors></mirrors><profiles></profiles></settings>";
+        + "<mirrors></mirrors>" + strictCentralProfileXml() + "</settings>";
+  }
+
+  /** A profile, active by default, that redefines `central` (for both regular
+   * artifacts and plugins) with <code>&lt;checksumPolicy&gt;fail&lt;/checksumPolicy&gt;</code>.
+   *
+   * <p>checksumPolicy is a repository property, not a mirror property, so it has
+   * to be attached to repository definitions; a mirrorOf=* mirror, where one is
+   * configured, then serves them. Maven's default policy is `warn`, which
+   * downloads and uses an artifact whose checksum does not match and only
+   * prints a warning; `fail` makes the build stop instead. */
+  static String strictCentralProfileXml() {
+    return "<profiles><profile><id>c8-strict-checksums</id>"
+        + "<repositories>" + strictRepoBody("repository") + "</repositories>"
+        + "<pluginRepositories>" + strictRepoBody("pluginRepository") + "</pluginRepositories>"
+        + "</profile></profiles>"
+        + "<activeProfiles><activeProfile>c8-strict-checksums</activeProfile></activeProfiles>";
+  }
+
+  private static String strictRepoBody(String element) {
+    return "<" + element + ">"
+        + "<id>central</id><name>c8-central</name>"
+        + "<releases><enabled>true</enabled><checksumPolicy>fail</checksumPolicy></releases>"
+        + "<snapshots><enabled>false</enabled><checksumPolicy>fail</checksumPolicy></snapshots>"
+        + "<url>https://repo.maven.apache.org/maven2</url>"
+        + "</" + element + ">";
   }
 
   static String xmlEscape(String s) {
@@ -736,7 +868,7 @@ final class Shared {
   static Path createMavenTempDir(String prefix) throws IOException {
     Path dir = Files.createTempDirectory(prefix);
     if (isWindows() || !hasWhitespace(dir.toString())) {
-      return dir;
+      return markOwnTempDir(dir);
     }
     deleteTree(dir);
     dir = Files.createTempDirectory(Paths.get("/tmp"), prefix);
@@ -745,7 +877,80 @@ final class Shared {
       throw new IOException("no temp directory without whitespace in its path is available, and "
           + "MAVEN_OPTS cannot carry such a path");
     }
+    return markOwnTempDir(dir);
+  }
+
+  /** Marker file written into every temp directory this tool creates, so a
+   * later run can recognise one that a killed run left behind (they can hold a
+   * settings.xml with the proxy password) without touching anything else. */
+  static final String TEMP_MARKER = ".c8-preflight-temp";
+
+  private static final String[] TEMP_PREFIXES = {"c8-depcheck", "c8-sdk-fetch", "c8-maven-trust"};
+
+  // Far past the longest probe timeout, so a run still in progress -- this
+  // tool started twice at once, say -- never loses its directory.
+  private static final long STALE_TEMP_MILLIS = 2L * 60 * 60 * 1000;
+
+  static Path markOwnTempDir(Path dir) throws IOException {
+    Files.createFile(dir.resolve(TEMP_MARKER));
     return dir;
+  }
+
+  /** Removes temp directories an earlier run left behind when it was killed
+   * before its own cleanup ran. Only a directory with one of this tool's
+   * prefixes, its marker file, and a marker older than STALE_TEMP_MILLIS is
+   * removed. Best effort: nothing here may fail the check. */
+  static void sweepStaleTempDirs() {
+    List<Path> roots = new ArrayList<>();
+    roots.add(Paths.get(System.getProperty("java.io.tmpdir")));
+    if (!isWindows()) {
+      roots.add(Paths.get("/tmp"));
+    }
+    long cutoff = System.currentTimeMillis() - STALE_TEMP_MILLIS;
+    for (Path root : roots) {
+      try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(root, "c8-*")) {
+        for (Path dir : entries) {
+          try {
+            if (isStaleOwnTempDir(dir, cutoff)) {
+              deleteTree(dir);
+            }
+          } catch (IOException | RuntimeException ignored) {
+            // not ours, unreadable, or already gone
+          }
+        }
+      } catch (IOException | RuntimeException ignored) {
+        // temp root unreadable
+      }
+    }
+  }
+
+  private static boolean isStaleOwnTempDir(Path dir, long cutoff) throws IOException {
+    String name = dir.getFileName().toString();
+    boolean prefixed = false;
+    for (String p : TEMP_PREFIXES) {
+      prefixed |= name.startsWith(p);
+    }
+    java.nio.file.LinkOption noFollow = java.nio.file.LinkOption.NOFOLLOW_LINKS;
+    if (!prefixed || !Files.isDirectory(dir, noFollow)) {
+      return false;
+    }
+    if (!isWindows()) {
+      // /tmp is shared between users: only a directory this user owns and
+      // nobody else can write to is removed, so another user can neither make
+      // this run delete their files nor swap something in during the removal.
+      if (!Files.getOwner(dir, noFollow).getName().equals(System.getProperty("user.name"))) {
+        return false;
+      }
+      java.util.Set<java.nio.file.attribute.PosixFilePermission> perms =
+          Files.getPosixFilePermissions(dir, noFollow);
+      if (perms.contains(java.nio.file.attribute.PosixFilePermission.GROUP_WRITE)
+          || perms.contains(java.nio.file.attribute.PosixFilePermission.OTHERS_WRITE)) {
+        return false;
+      }
+    }
+    Path marker = dir.resolve(TEMP_MARKER);
+    return Files.isRegularFile(marker, noFollow)
+        && Files.getLastModifiedTime(marker, noFollow).toMillis() < cutoff;
   }
 
   private static boolean hasWhitespace(String s) {

@@ -17,17 +17,29 @@ RUNTIME = "python"
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 # Matches inline URL credentials (scheme://user:pass@host) so they can be
-# masked out of any text before it's emitted.
-_URL_CREDS_RE = re.compile(r"(\w+://)[^/@\s:]+:[^/@\s]+@")
+# masked out of any text before it's emitted. The userinfo ends at the last '@'
+# before the first '/', so an unencoded '@' inside a password is covered, while
+# an '@' in a path (https://nexus:8443/repository/npm/@scope/...) is not
+# mistaken for one.
+_URL_CREDS_RE = re.compile(r"""(\w+://)[^\s"'<>/@]*(?:@[^\s"'<>/@]*)*@""")
+
+# Query parameters that commonly carry a credential (?apikey=..., &access_token=...):
+# a name ending in one of the keywords, or with the keyword as a separated part.
+_URL_SECRET_PARAM_RE = re.compile(
+    r"""([?&][A-Za-z0-9_.-]*(?:token|key|secret|password|passwd|pwd|auth|signature|sig)(?:[_.-][A-Za-z0-9_.-]*)?=)[^&#\s"'<>]+""",
+    re.IGNORECASE,
+)
 
 
 def scrub_url_creds(text):
-    """Mask user:pass@ credentials in any URL embedded in text. Applied to
-    every fragment detail before emission, so a proxy password carried in an
-    httpx/socket exception string can never reach stdout in the clear."""
+    """Mask user:pass@ credentials and credential-like query parameters in any
+    URL embedded in text. Applied to every fragment detail before emission, so
+    a proxy password carried in an httpx/socket exception string can never
+    reach stdout in the clear."""
     if not text:
         return text
-    return _URL_CREDS_RE.sub(r"\1****:****@", text)
+    text = _URL_CREDS_RE.sub(r"\1****:****@", text)
+    return _URL_SECRET_PARAM_RE.sub(r"\1****", text)
 
 
 def silence_stdlib_logging():
@@ -41,6 +53,26 @@ def silence_stdlib_logging():
     import logging
 
     logging.disable(logging.CRITICAL)
+
+
+# Secrets only the probes themselves need. Package managers (pip) run code from
+# what they download, so they are started without these.
+SECRET_ENV_NAMES = (
+    "CAMUNDA_CLIENT_SECRET",
+    "CAMUNDA_CLIENT_AUTH_CLIENTSECRET",
+    "ZEEBE_CLIENT_SECRET",
+    "CAMUNDA_BASIC_AUTH_PASSWORD",
+    "CAMUNDA_CLIENT_AUTH_PASSWORD",
+    "CAMUNDA_CONSOLE_CLIENT_SECRET",
+    "CAMUNDA_JAVA_TRUSTSTORE_PASSWORD",
+)
+
+
+def env_without_secrets():
+    """A copy of the environment with SECRET_ENV_NAMES removed (in any case,
+    since Windows environment names are case-insensitive)."""
+    drop = {n.upper() for n in SECRET_ENV_NAMES}
+    return {k: v for k, v in os.environ.items() if k.upper() not in drop}
 
 
 def eprint(*args, **kwargs):
@@ -103,13 +135,21 @@ def get_proxy_url():
 def mask_proxy(proxy_url):
     if not proxy_url:
         return ""
-    p = urlparse(proxy_url)
-    if p.username:
+    try:
+        p = urlparse(proxy_url)
+        port = p.port
+    except ValueError:
+        return "(proxy configured)"
+    # Without a scheme and host ("user:pass@proxy:8080") the parse can't tell
+    # credentials from the address, so nothing of the value is repeated.
+    if not p.scheme or not p.hostname:
+        return "(proxy configured)"
+    if "@" in p.netloc:
         netloc = "****:****@%s" % p.hostname
-        if p.port:
-            netloc += ":%d" % p.port
+        if port:
+            netloc += ":%d" % port
         return p._replace(netloc=netloc).geturl()
-    return proxy_url
+    return scrub_url_creds(proxy_url)
 
 
 def resolve_api_host():

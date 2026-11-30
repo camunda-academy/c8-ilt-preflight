@@ -248,12 +248,12 @@ func TestNotes_NoActionMappedFallsBackToDetail(t *testing.T) {
 func TestNotes_ConfigDiagnosticKeepsFullDetailInNotes(t *testing.T) {
 	r := model.Result{
 		Probes: []model.ProbeFragment{
-			{Runtime: "java", Target: "bru-2.api.camunda.io (config)", Verdict: model.VerdictWarn, ErrorClass: model.ErrConfigError, Detail: "CAMUNDA_MTLS_CA_PATH is set, but Java needs a different variable name."},
+			{Runtime: "java", Target: "bru-2.api.camunda.io (config)", Verdict: model.VerdictWarn, ErrorClass: model.ErrConfigError, Detail: "CAMUNDA_JAVA_TRUSTSTORE is set to /tmp/missing.jks, but that file does not exist -- NOT applying it."},
 		},
 		Overall: model.Overall{Verdict: model.VerdictWarn},
 	}
 	got := Notes(r)
-	if !strings.Contains(got, "CAMUNDA_MTLS_CA_PATH is set, but Java needs a different variable name.") {
+	if !strings.Contains(got, "CAMUNDA_JAVA_TRUSTSTORE is set to /tmp/missing.jks, but that file does not exist -- NOT applying it.") {
 		t.Fatalf("expected a config diagnostic to keep its full detail in Notes (its only appearance), got %q", got)
 	}
 }
@@ -406,15 +406,15 @@ func TestNotes_KeepsDistinctTrustStoresSeparate(t *testing.T) {
 func TestNotes_CollapsesExactDuplicateWarnings(t *testing.T) {
 	r := model.Result{
 		Probes: []model.ProbeFragment{
-			{Runtime: "java", Target: "bru-2.api.camunda.io (config)", Verdict: model.VerdictWarn, ErrorClass: model.ErrConfigError, Detail: "CAMUNDA_MTLS_CA_PATH is set, but Java needs a different variable name."},
+			{Runtime: "java", Target: "bru-2.api.camunda.io (config)", Verdict: model.VerdictWarn, ErrorClass: model.ErrConfigError, Detail: "CAMUNDA_JAVA_TRUSTSTORE is set to /tmp/missing.jks, but that file does not exist -- NOT applying it."},
 			{Runtime: "java", Target: "bru-2.api.camunda.io:443", Verdict: model.VerdictPass, ErrorClass: model.ErrOK, TrustStoreExercised: "the default certificate store"},
-			{Runtime: "java", Target: "bru-2.api.camunda.io (config)", Verdict: model.VerdictWarn, ErrorClass: model.ErrConfigError, Detail: "CAMUNDA_MTLS_CA_PATH is set, but Java needs a different variable name."},
+			{Runtime: "java", Target: "bru-2.api.camunda.io (config)", Verdict: model.VerdictWarn, ErrorClass: model.ErrConfigError, Detail: "CAMUNDA_JAVA_TRUSTSTORE is set to /tmp/missing.jks, but that file does not exist -- NOT applying it."},
 			{Runtime: "java", Target: "bru-2.api.camunda.io (sdk status)", Verdict: model.VerdictPass, ErrorClass: model.ErrOK, TrustStoreExercised: "the default certificate store"},
 		},
 		Overall: model.Overall{Verdict: model.VerdictWarn},
 	}
 	got := Notes(r)
-	if n := strings.Count(got, "needs a different variable name"); n != 1 {
+	if n := strings.Count(got, "/tmp/missing.jks"); n != 1 {
 		t.Fatalf("expected the identical config warning to collapse to 1 bullet, got %d in %q", n, got)
 	}
 }

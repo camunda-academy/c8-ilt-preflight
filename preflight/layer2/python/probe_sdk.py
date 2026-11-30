@@ -17,8 +17,11 @@ cluster", and a tier that silently SKIPs answers nothing; a SKIP sitting among
 PASS lines reads as "fine" to a participant scanning the output. The cost is a
 pip install on first run, which on a blocked network fails fast and is itself
 diagnostic):
-  the pinned SDK version (camunda-orchestration-sdk >=9,<10) is installed if it
-  isn't already present, then this proceeds. --no-install, or
+  the pinned SDK version (SDK_VERSION below) is installed if the SDK isn't
+  already present, then this proceeds. An SDK that is already installed is
+  left alone, even at another version -- it lives in the user's own Python
+  environment, not in this tool's folder -- and the check then says which
+  version it ran with. --no-install, or
   CAMUNDA_SDK_AUTO_INSTALL=0, opts out for a machine where writing into
   site-packages is unwanted; the Go binary spells the same thing
   --no-sdk-install. If installation is disabled or fails, this emits a SKIP
@@ -47,23 +50,23 @@ from _shared import (
     has_cluster_target,
     is_verbose,
     normalize_rest_base,
+    env_without_secrets,
     resolve_is_full,
     silence_stdlib_logging,
 )
 
-# Exact version pin: a range like ">=9,<10" would let auto-install silently
-# pull a FUTURE compromised 9.x release; pin the exact version we verified.
-# Bump deliberately per Camunda release.
-SDK_VERSION = "9.0.1"
+# Exact version pin: a range like ">=10,<11" would let auto-install silently
+# pull a FUTURE compromised 10.x release; pin the exact version we verified.
+# Bump deliberately per Camunda release, and regenerate requirements.lock with it.
+SDK_VERSION = "10.4.5"
 SDK_SPEC = "camunda-orchestration-sdk==%s" % SDK_VERSION
-# Optional operator-supplied hash-locked requirements file next to this probe.
-# When present, install with --require-hashes so pip refuses any artifact whose
-# hash doesn't match — the real defense against dependency-confusion / mirror
-# poisoning (an attacker publishing camunda-orchestration-sdk==9.0.1 to an
-# internal index pip happens to prefer). Not shipped by default because a
-# cross-platform hash lock (pydantic-core etc. have per-OS binary wheels) must
-# be generated per environment (e.g. `pip-compile --generate-hashes`) rather
-# than committed once and assumed portable.
+# Hash-locked requirements file shipped next to this probe, covering the SDK
+# and every dependency for all platforms and Python versions (its header says
+# how to regenerate it). With it, pip installs with --require-hashes and
+# refuses any artifact whose hash doesn't match — the real defense against
+# dependency-confusion / mirror poisoning (an attacker publishing a package
+# under one of these names to an internal index pip happens to prefer). If it
+# is missing, the probe falls back to the exact top-level pin and says so.
 LOCK_FILENAME = "requirements.lock"
 INSTALL_TIMEOUT_SECONDS = 90
 
@@ -106,6 +109,25 @@ def try_import_sdk():
         return None, None, str(e)
 
 
+def installed_version_note():
+    """A sentence for the SDK fragments when the importable SDK is not the
+    pinned version, else None. Installing over it is not this check's call:
+    it may be the participant's own install, used by their own projects."""
+    try:
+        from importlib.metadata import version
+
+        installed = version("camunda-orchestration-sdk")
+    except Exception:
+        return None
+    if installed == SDK_VERSION:
+        return None
+    eprint("[python sdk-probe] checked with the installed camunda-orchestration-sdk %s, not the pinned %s"
+           % (installed, SDK_VERSION))
+    return ("(Checked with the installed camunda-orchestration-sdk %s, not the pinned %s; an existing "
+            "installation is left as it is. To check with the pinned version: pip install \"%s\")"
+            % (installed, SDK_VERSION, SDK_SPEC))
+
+
 def _lock_path():
     import os
 
@@ -136,7 +158,14 @@ def install_sdk():
     lock = _lock_path()
     warn = None
     if lock:
-        install_args = ["--require-hashes", "-r", lock]
+        with open(lock, encoding="utf-8") as f:
+            pinned = SDK_SPEC + " " in f.read()
+        if not pinned:
+            # Installing it anyway would test a different SDK version than the
+            # one this probe pins.
+            return "%s does not lock %s (it was not regenerated after the last SDK version bump)" % (
+                LOCK_FILENAME, SDK_SPEC), None
+        install_args = ["--require-hashes", "--only-binary=:all:", "-r", lock]
         eprint("[python sdk-probe] installing from hash-locked %s" % LOCK_FILENAME)
     else:
         install_args = ["--only-binary=:all:", SDK_SPEC]
@@ -157,7 +186,8 @@ def install_sdk():
         cmd = [sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", *extra_args, *install_args]
         eprint("[python sdk-probe] installing (%s)..." % ("user" if extra_args else "default"))
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=INSTALL_TIMEOUT_SECONDS)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=INSTALL_TIMEOUT_SECONDS,
+                                    env=env_without_secrets())
         except subprocess.TimeoutExpired:
             last_detail = "pip install timed out after %ds" % INSTALL_TIMEOUT_SECONDS
             continue  # try the --user variant before giving up
@@ -343,10 +373,14 @@ def main():
             return 0
         eprint("[python sdk-probe] installed %s" % SDK_SPEC)
 
+    version_note = installed_version_note()
+
     exit_code = 0
     import json
 
     for frag in run_checks(sdk_mod, sdk_errors):
+        if version_note and "(sdk " in frag.get("target", ""):
+            frag["detail"] += " " + version_note
         print(json.dumps(frag))
         sys.stdout.flush()
         if frag["verdict"] not in ("PASS", "WARN", "SKIP"):

@@ -3,9 +3,15 @@
 package launcher
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
+
+	"c8preflight/internal/redact"
 )
 
 // Killing a timed-out probe on Windows must reach the WHOLE process tree, not
@@ -92,7 +98,34 @@ type processTreeKiller struct {
 // configureSysProcAttr is a no-op on Windows: Job Object membership is set up
 // after Start() (see newProcessTreeKiller), and needs no CreationFlags set
 // beforehand.
-func configureSysProcAttr(cmd *exec.Cmd) {}
+func configureSysProcAttr(cmd *exec.Cmd) error {
+	return runBatchVerbatim(cmd)
+}
+
+// runBatchVerbatim makes cmd.exe run a probe's run.cmd by its exact path.
+// Left to os/exec, a path without spaces is handed to cmd.exe unquoted, and
+// cmd.exe then splits it at characters such as '&' (a folder named "R&D"),
+// running the second half relative to the current directory instead. The
+// "/s /c" form with the path in doubled quotes is how cmd.exe runs a path
+// verbatim; "/d" skips any AutoRun commands from the registry. '%' and '!'
+// are refused instead, because cmd.exe expands them even inside quotes.
+func runBatchVerbatim(cmd *exec.Cmd) error {
+	entry := cmd.Path
+	if ext := strings.ToLower(filepath.Ext(entry)); ext != ".cmd" && ext != ".bat" {
+		return nil
+	}
+	if strings.ContainsAny(entry, `%!"`) {
+		return fmt.Errorf("the tool's folder path (%s) contains %% or !, which a Windows batch file cannot safely run from: move the tool to a folder without these characters", redact.MaskHomeDir(filepath.Dir(entry)))
+	}
+	systemRoot := os.Getenv("SystemRoot")
+	if systemRoot == "" {
+		systemRoot = `C:\Windows`
+	}
+	cmd.Path = filepath.Join(systemRoot, "System32", "cmd.exe")
+	cmd.Args = []string{cmd.Path}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd.exe /d /s /c ""` + entry + `""`}
+	return nil
+}
 
 // newProcessTreeKiller creates an anonymous Job Object, assigns cmd's already-
 // started process to it, and returns a kill function that terminates every

@@ -14,8 +14,9 @@ import (
 // group leader; every child it forks inherits that same group unless it
 // explicitly opts out, so signaling the group (a negative PID) reaches the
 // whole tree in one call.
-func configureSysProcAttr(cmd *exec.Cmd) {
+func configureSysProcAttr(cmd *exec.Cmd) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return nil
 }
 
 // newProcessTreeKiller returns a kill function that signals the whole process

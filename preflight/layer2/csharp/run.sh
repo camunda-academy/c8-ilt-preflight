@@ -46,6 +46,13 @@ else
   DOTNET=dotnet
 fi
 
+# Restore and build run code from downloaded packages (MSBuild targets); only
+# the probes themselves need the cluster credentials, so those two steps run
+# without them.
+dotnet_without_secrets() {
+  ( unset CAMUNDA_CLIENT_SECRET CAMUNDA_CLIENT_AUTH_CLIENTSECRET ZEEBE_CLIENT_SECRET CAMUNDA_BASIC_AUTH_PASSWORD CAMUNDA_CLIENT_AUTH_PASSWORD CAMUNDA_CONSOLE_CLIENT_SECRET CAMUNDA_JAVA_TRUSTSTORE_PASSWORD; "$DOTNET" "$@" )
+}
+
 # The SDK must be new enough to BUILD the tier-2 project, which is fixed at
 # net8.0 to keep its lockfile valid: an older SDK cannot target a newer
 # framework at all. Checked up front so this surfaces as a plain SKIP naming the
@@ -60,7 +67,7 @@ esac
 rc=0
 
 # --- Tier 1: native trust probe (mandatory, zero NuGet dependencies) ---
-if "$DOTNET" build "$DIR/Probe/Probe.csproj" -c Release -o "$DIR/Probe/out" --nologo -v quiet 1>&2; then
+if dotnet_without_secrets build "$DIR/Probe/Probe.csproj" -c Release -o "$DIR/Probe/out" --nologo -v quiet 1>&2; then
   "$DOTNET" "$DIR/Probe/out/Probe.dll" "$@" || rc=1
 else
   # Emit a fragment, not just stderr. This tier is mandatory, so a build failure
@@ -100,7 +107,7 @@ SDK_ASSETS="$DIR/SdkProbe/obj/project.assets.json"
 restore_failed=0
 if [ ! -f "$SDK_ASSETS" ] && [ "$auto_install" = "1" ] && [ "$sdk_major" -ge 8 ]; then
   echo "[csharp sdk-probe] restoring Camunda.Orchestration.Sdk via 'dotnet restore --locked-mode' against the committed packages.lock.json (first run only, cached after)..." >&2
-  if ! "$DOTNET" restore "$DIR/SdkProbe/SdkProbe.csproj" --locked-mode 1>&2; then
+  if ! dotnet_without_secrets restore "$DIR/SdkProbe/SdkProbe.csproj" --locked-mode 1>&2; then
     restore_failed=1
   fi
 fi
@@ -121,7 +128,7 @@ elif [ "$restore_failed" = "1" ]; then
   # no separate NuGet-mirror-isolation probe here to defer to.
   echo '{"runtime":"csharp","trustStoreExercised":"","target":"sdk","verdict":"SKIP","errorClass":"OK","detail":"Camunda.Orchestration.Sdk auto-install failed (dotnet restore --locked-mode) -- see stderr above; this is often a corporate NuGet mirror/proxy blocking nuget.org, or a lock-file hash mismatch. Manual install: dotnet restore layer2/csharp/SdkProbe/SdkProbe.csproj --locked-mode"}'
 elif [ -f "$SDK_ASSETS" ]; then
-  if "$DOTNET" build "$DIR/SdkProbe/SdkProbe.csproj" -c Release -o "$DIR/SdkProbe/out" --nologo -v quiet 1>&2; then
+  if dotnet_without_secrets build "$DIR/SdkProbe/SdkProbe.csproj" -c Release -o "$DIR/SdkProbe/out" --nologo -v quiet 1>&2; then
     "$DOTNET" "$DIR/SdkProbe/out/SdkProbe.dll" "$@" || rc=1
   else
     # A fragment rather than stderr alone: this tier's build can fail even after

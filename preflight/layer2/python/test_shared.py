@@ -115,6 +115,32 @@ class ScrubUrlCredsTest(unittest.TestCase):
         s = _shared.scrub_url_creds("reached https://bru-2.api.camunda.io/v2/status")
         self.assertEqual(s, "reached https://bru-2.api.camunda.io/v2/status")
 
+    def test_masks_password_with_at(self):
+        s = _shared.scrub_url_creds("proxy http://u:p@ss@proxy.corp:3128 failed")
+        self.assertEqual(s, "proxy http://****:****@proxy.corp:3128 failed")
+
+    def test_masks_credential_query_parameters(self):
+        s = _shared.scrub_url_creds("GET https://nexus.corp/repo?apikey=SECRET&x=1")
+        self.assertEqual(s, "GET https://nexus.corp/repo?apikey=****&x=1")
+        s = _shared.scrub_url_creds("GET https://h.example/a?keyword=x&designation=y")
+        self.assertEqual(s, "GET https://h.example/a?keyword=x&designation=y")
+
+    def test_at_in_path_is_not_userinfo(self):
+        for raw in ("https://registry.npmjs.org/@camunda8/orchestration-cluster-api",
+                    "https://nexus.corp:8443/repository/npm/@camunda8/x"):
+            self.assertEqual(_shared.scrub_url_creds(raw), raw)
+
+
+class MaskProxyTest(unittest.TestCase):
+    # A value the parser can't split reliably must not be echoed at all.
+    def test_unparseable_values_are_not_echoed(self):
+        for raw in ("u:pass@p.example:8080", "http://u:pa/ss@p.example:3128", "http://p:notaport"):
+            self.assertEqual(_shared.mask_proxy(raw), "(proxy configured)")
+
+    def test_masks_credentials_keeps_address(self):
+        self.assertEqual(_shared.mask_proxy("http://alice:s3cret@proxy.corp:8080"), "http://****:****@proxy.corp:8080")
+        self.assertEqual(_shared.mask_proxy("http://proxy.corp:8080"), "http://proxy.corp:8080")
+
 
 class SilenceStdlibLoggingTest(unittest.TestCase):
     # Regression test: after silencing, a dependency logging via the stdlib

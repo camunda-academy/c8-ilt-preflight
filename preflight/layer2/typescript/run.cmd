@@ -16,13 +16,16 @@ rem Node needs neither -- both tiers are plain, already-runnable JS, and
 rem probe_sdk.js resolves/installs its own dependency via ordinary
 rem node_modules lookup rooted at this directory.
 setlocal enabledelayedexpansion
+rem A bare command name (javac, node, python, dotnet, mvn) must come from PATH,
+rem never from the folder the tool was started in.
+set "NoDefaultCurrentDirectoryInExePath=1"
 set "DIR=%~dp0"
 set "NODEEXE="
 set "NODEVER="
 set "NODEMAJOR="
 
 rem Minimum Node this check needs -- read off the sources, not guessed: the
-rem exact-pinned tier-2 SDK (@camunda8/orchestration-cluster-api 9.1.4 in
+rem exact-pinned tier-2 SDK (@camunda8/orchestration-cluster-api 10.2.1 in
 rem package.json/package-lock.json) declares engines.node ">=22", npm's own
 rem install-time-enforced contract and the same 22+ the PATH-lookup message
 rem below already cites. Its lower sub-floors are Node 18 (the global `fetch`

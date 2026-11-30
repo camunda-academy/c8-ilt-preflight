@@ -183,6 +183,12 @@ type Result struct {
 	Arch            string `json:"arch"`
 	TrainingGroupID string `json:"trainingGroupId,omitempty"`
 
+	// CommandLine is the invocation that produced this result, censored for
+	// sharing: program file name, flags, and values with secrets, URL
+	// credentials, home-directory usernames and (unless --unmasked-hostnames)
+	// the proxy host removed.
+	CommandLine string `json:"commandLine,omitempty"`
+
 	// StacksRequested is the human-readable --stacks/--auto selection (e.g.
 	// "java, python" or "(auto-detect)"), shown in the terminal Header before
 	// Layer 2 runs -- it reflects what was REQUESTED, not RuntimesDetected

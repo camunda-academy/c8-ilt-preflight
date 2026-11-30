@@ -122,6 +122,11 @@ func TestMaskHomeDir(t *testing.T) {
 		{"macos", `/Users/jsmith/.pyenv/versions/3.11/bin/python`, `/Users/<redacted-user>/.pyenv/versions/3.11/bin/python`},
 		{"linux", `/home/jsmith/.nvm/versions/node/v22/bin/node`, `/home/<redacted-user>/.nvm/versions/node/v22/bin/node`},
 		{"wsl", `/mnt/c/Users/jsmith/venv/Scripts/python.exe`, `/mnt/c/Users/<redacted-user>/venv/Scripts/python.exe`},
+		{"windows path escaped by %q", `"C:\\Users\\jsmith\\ca.pem"`, `"C:\\Users\\<redacted-user>\\ca.pem"`},
+		{"lower-case windows path", `c:\users\jsmith\x`, `c:\users\<redacted-user>\x`},
+		{"message continues after the name", `mkdir C:\Users\jsmith: Access is denied. Re-run with --out C:\temp`, `mkdir C:\Users\<redacted-user>: Access is denied. Re-run with --out C:\temp`},
+		{"windows name with a space", `C:\Users\John Doe\x`, `C:\Users\<redacted-user>\x`},
+		{"url path is not a home dir", `GET https://h.example/v2/users/search`, `GET https://h.example/v2/users/search`},
 		{"no home dir segment", `C:\Program Files\dotnet\dotnet.exe`, `C:\Program Files\dotnet\dotnet.exe`},
 		{"empty", "", ""},
 	}
@@ -210,5 +215,18 @@ func TestScanForLeak_ProxyProseDoesNotSuppressOutput(t *testing.T) {
 	realToken := "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abcdefghij"
 	if reason := s.ScanForLeak(realToken); reason == "" {
 		t.Error("an actual bearer token was not detected")
+	}
+}
+
+// A secret too short to tell apart from ordinary text still blocks the write,
+// but must not be reported as a bug in the tool.
+func TestScanForLeakShortSecret(t *testing.T) {
+	short := Secrets{ProxyPassword: "pw"}.ScanForLeak("the path goes upward")
+	if short == "" || LeakIsUnexpected(short) || !strings.Contains(short, "too short") {
+		t.Errorf("short secret: %q", short)
+	}
+	long := Secrets{ProxyPassword: "Pr0xy-Pw9"}.ScanForLeak("auth Pr0xy-Pw9 failed")
+	if !LeakIsUnexpected(long) {
+		t.Errorf("a real leak must be reported as one: %q", long)
 	}
 }

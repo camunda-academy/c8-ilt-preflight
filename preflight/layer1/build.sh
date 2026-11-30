@@ -8,7 +8,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELEASES_DIR="$SCRIPT_DIR/../releases"
-VERSION="${PREFLIGHT_VERSION:-1.0.1}"
+VERSION="${PREFLIGHT_VERSION:-1.0.2}"
 
 mkdir -p "$RELEASES_DIR"
 cd "$SCRIPT_DIR"
